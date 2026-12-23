@@ -706,6 +706,8 @@ begin
       V.Px := Tok.Number * 96 / 2.54
     else if UnitStr = 'mm' then
       V.Px := Tok.Number * 96 / 25.4
+    else if UnitStr = 'q' then
+      V.Px := Tok.Number * 96 / 101.6
     else if UnitStr = 'pc' then
       V.Px := Tok.Number * 96 / 6
     else if GCalcCtx <> nil then
@@ -1088,7 +1090,7 @@ begin
       Exit;
     UnitStr := PixieLowerCase(Token.Str);
     UnitIdx := PixieValueIndex(UnitStr,
-      '%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;fr;cqw;cqh;cqi;cqb;cqmin;cqmax');
+      '%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;fr;cqw;cqh;cqi;cqb;cqmin;cqmax;q');
     if UnitIdx < 0 then
       Exit;
     Len := TPixieCssLength.Create(Token.Number, TPixieCssUnits(UnitIdx + 1));

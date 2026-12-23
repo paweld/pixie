@@ -211,7 +211,7 @@ type
   );
 
   // CSS units
-  // 'none;%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;fr;cqw;cqh;cqi;cqb;cqmin;cqmax'
+  // 'none;%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;fr;cqw;cqh;cqi;cqb;cqmin;cqmax;q'
   TPixieCssUnits = (
     cssUnitsNone,
     cssUnitsPercentage,
@@ -236,6 +236,7 @@ type
     cssUnitsCqb,
     cssUnitsCqmin,
     cssUnitsCqmax,
+    cssUnitsQ,
     cssUnitsCalc
   );
 
@@ -602,7 +603,7 @@ const
   BorderStyleStrings = 'none;hidden;dotted;dashed;solid;double;groove;ridge;inset;outset';
   ElementFloatStrings = 'none;left;right';
   ElementClearStrings = 'none;left;right;both';
-  CssUnitsStrings = 'none;%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;fr;cqw;cqh;cqi;cqb;cqmin;cqmax';
+  CssUnitsStrings = 'none;%;in;cm;mm;em;ex;pt;pc;px;vw;vh;vmin;vmax;rem;ch;fr;cqw;cqh;cqi;cqb;cqmin;cqmax;q';
   BackgroundAttachmentStrings = 'scroll;fixed';
   BackgroundRepeatStrings = 'repeat;repeat-x;repeat-y;no-repeat';
   BackgroundBoxStrings = 'border-box;padding-box;content-box';

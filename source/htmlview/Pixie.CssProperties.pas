@@ -680,6 +680,12 @@ begin
         Result := Ctx.Cont.PtToPx(Val.Val * 72 / 25.4)
       else
         Result := Val.Val * 96 / 25.4;
+    // 1Q = 1/4 mm
+    cssUnitsQ:
+      if Ctx.Cont <> nil then
+        Result := Ctx.Cont.PtToPx(Val.Val * 72 / 101.6)
+      else
+        Result := Val.Val * 96 / 101.6;
     cssUnitsPc:
       if Ctx.Cont <> nil then
         Result := Ctx.Cont.PtToPx(Val.Val * 12)

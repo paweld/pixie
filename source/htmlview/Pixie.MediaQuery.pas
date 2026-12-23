@@ -318,6 +318,7 @@ begin
         cssUnitsIn:   Val0Number := Val0Number * 96;
         cssUnitsCm:   Val0Number := Val0Number * (96 / 2.54);
         cssUnitsMm:   Val0Number := Val0Number * (96 / 25.4);
+        cssUnitsQ:    Val0Number := Val0Number * (96 / 101.6);
         cssUnitsEx:   Val0Number := Val0Number * 8; // approximate
         cssUnitsCh:   Val0Number := Val0Number * 8; // approximate
         cssUnitsVw:   Val0Number := Val0Number; // can't convert without viewport, keep as-is

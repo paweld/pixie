@@ -693,6 +693,12 @@ begin
         Result := FContainer.PtToPx(Val.Val * 72 / 25.4)
       else
         Result := Val.Val * 96 / 25.4;
+    // 1Q = 1/4 mm
+    cssUnitsQ:
+      if FContainer <> nil then
+        Result := FContainer.PtToPx(Val.Val * 72 / 101.6)
+      else
+        Result := Val.Val * 96 / 101.6;
     cssUnitsVw, cssUnitsCqw, cssUnitsCqi:
       Result := FMedia.Width * Val.Val / 100;
     cssUnitsVh, cssUnitsCqh, cssUnitsCqb:
