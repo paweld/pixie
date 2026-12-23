@@ -1240,7 +1240,7 @@ begin
   // Create font via container
   Descr.Init;
   Descr.Family := FFontFamily;
-  Descr.Size := Round(FS);
+  Descr.Size := FS;
   Descr.Style := FFontStyle;
   Descr.Variant := FFontVariant;
   Descr.Weight := Round(FCssFontWeight.Val);
