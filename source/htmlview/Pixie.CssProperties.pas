@@ -935,9 +935,8 @@ begin
   Assert(Doc is TPixieHtmlTag);
   InitComputeContext(TPixieHtmlTag(Doc), Ctx);
   Px := CtxToPixels(Width, FFontMetrics, Ctx);
-  if (Px > 0) and (Px < 1) then
-    Px := 1
-  else
+  // Sub-pixel widths are kept; the canvas draws at least one device pixel
+  if (Px <= 0) or (Px >= 1) then
     Px := Floor(Px);
   Width.SetValue(Px, cssUnitsPx);
 end;
