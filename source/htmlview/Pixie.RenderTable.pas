@@ -253,6 +253,26 @@ begin
   end;
 end;
 
+// Padding and borders added to a column width in fixed layout: a spanning
+// cell's are divided over its columns, none for its percentage width
+function FixedWidthOffset(const ColRec: TPixieTableColumn): TPixiePixel;
+var
+  Cell: PPixieTableCell;
+  El: TPixieRenderItem;
+begin
+  Result := 0;
+  Cell := ColRec.FixedCell;
+  if Cell = nil then
+    Exit;
+  El := TPixieRenderItem(Cell^.El);
+  if El.Css.BoxSizing = bxBorderBox then
+    Exit;
+  if Cell^.Colspan <= 1 then
+    Result := El.ContentOffsetWidth
+  else if Cell^.CssWidth.Units <> cssUnitsPercentage then
+    Result := El.ContentOffsetWidth / Cell^.Colspan;
+end;
+
 procedure ApplyColWidths(TableEl: TPixieElement; Grid: TPixieTableGrid);
 var
   I, J, ColIdx, Span, K, Code: Integer;
@@ -298,9 +318,14 @@ begin
           else
             Len := TPixieCssLength.Create(X, cssUnitsPx);
           for K := 0 to Span - 1 do
-            if (ColIdx + K < Grid.ColsCount) and
-               Grid.GetColumnPtr(ColIdx + K)^.CssWidth.IsPredefined then
-              Grid.GetColumnPtr(ColIdx + K)^.CssWidth := Len;
+            if ColIdx + K < Grid.ColsCount then
+            begin
+              if Grid.GetColumnPtr(ColIdx + K)^.CssWidth.IsPredefined then
+                Grid.GetColumnPtr(ColIdx + K)^.CssWidth := Len;
+              // a column width wins over cells in fixed layout
+              Grid.GetColumnPtr(ColIdx + K)^.FixedCssWidth := Len;
+              Grid.GetColumnPtr(ColIdx + K)^.FixedCell := nil;
+            end;
         end;
       end;
 
@@ -458,7 +483,7 @@ var
   SpanCol, SpanRow: Integer;
   MinTotalWidth, MaxTotalWidth, Gap: TPixiePixel;
   TableWidth, MinTableWidth, MaxTableWidth: TPixiePixel;
-  RowSpanFound: Boolean;
+  RowSpanFound, FixedLayout: Boolean;
   H: TPixiePixel;
   TableHeightSpacing: TPixiePixel;
   BlockHeight, MinHeight, MinimumTableHeight: TPixiePixel;
@@ -476,6 +501,9 @@ begin
     Exit(0);
 
   SelfSize := CalculateContainingBlockContext(CbContext);
+  // a table with an auto width uses the auto layout
+  FixedLayout := (SrcEl.Css.TableLayout = tlFixed) and
+    (SelfSize.Width.ValueType <> cbcAuto);
 
   // Calculate table horizontal spacing
   TableWidthSpacing := 0;
@@ -580,6 +608,8 @@ begin
             TPixieRenderItem(Cell^.El).ContentOffsetWidth);
       end;
     end;
+    if FixedLayout then
+      ColRec.CssWidthOffset := FixedWidthOffset(ColRec);
     FGrid.SetColumn(Col, ColRec);
   end;
 
@@ -624,14 +654,12 @@ begin
 
   if SelfSize.Width.ValueType = cbcAbsolute then
     TableWidth := FGrid.CalcTableWidth(
-      SelfSize.RenderWidth.Value - TableWidthSpacing, False,
-      SrcEl.Css.TableLayout = tlFixed,
+      SelfSize.RenderWidth.Value - TableWidthSpacing, False, FixedLayout,
       MinTableWidth, MaxTableWidth)
   else
     TableWidth := FGrid.CalcTableWidth(
       SelfSize.RenderWidth.Value - TableWidthSpacing,
-      SelfSize.Width.ValueType = cbcAuto,
-      SrcEl.Css.TableLayout = tlFixed,
+      SelfSize.Width.ValueType = cbcAuto, FixedLayout,
       MinTableWidth, MaxTableWidth);
 
   MinTableWidth := MinTableWidth + TableWidthSpacing;

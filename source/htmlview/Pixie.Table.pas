@@ -41,6 +41,8 @@ type
     Right: TPixiePixel;
     CssWidth: TPixieCssLength;
     CssWidthOffset: TPixiePixel; // padding + borders added to a CSS width
+    FixedCssWidth: TPixieCssLength; // width in fixed table layout
+    FixedCell: Pointer; // first-row cell that sets FixedCssWidth
     procedure Init;
     procedure InitWithWidths(AMinW, AMaxW: TPixiePixel);
   end;
@@ -210,6 +212,8 @@ begin
   Right := 0;
   CssWidth.SetPredef(0);
   CssWidthOffset := 0;
+  FixedCssWidth.SetPredef(0);
+  FixedCell := nil;
 end;
 
 procedure TPixieTableColumn.InitWithWidths(AMinW, AMaxW: TPixiePixel);
@@ -223,6 +227,8 @@ begin
   Right := 0;
   CssWidth.SetPredef(0);
   CssWidthOffset := 0;
+  FixedCssWidth.SetPredef(0);
+  FixedCell := nil;
 end;
 
 { TPixieTableCell }
@@ -419,6 +425,23 @@ begin
       end;
     end;
   end;
+
+  // Fixed layout takes widths from the first row; a spanning cell's
+  // width is divided over its columns (CSS 2.1, 17.5.2.1)
+  if FRowsCount > 0 then
+    for Col := 0 to FColsCount - 1 do
+    begin
+      PC := GetCell(Col, 0);
+      if (PC <> nil) and (PC^.El <> nil) and
+         (not PC^.CssWidth.IsPredefined) then
+        for I := Col to Min(Col + PC^.Colspan, FColsCount) - 1 do
+        begin
+          ColP := FColumns.Ptr(I);
+          ColP^.FixedCssWidth := TPixieCssLength.Create(
+            PC^.CssWidth.Val / PC^.Colspan, PC^.CssWidth.Units);
+          ColP^.FixedCell := PC;
+        end;
+    end;
 end;
 
 function TPixieTableGrid.GetCell(Col, Row: Integer): PPixieTableCell;
@@ -692,6 +715,7 @@ var
   ColP: PPixieTableColumn;
   Excess, ScaledPct, NeededBase: TPixiePixel;
   RemainingWidth: TPixiePixel;
+  HasLength: Boolean;
 begin
   MinTableWidth := 0;
   MaxTableWidth := 0;
@@ -704,14 +728,15 @@ begin
     for Col := 0 to FColsCount - 1 do
     begin
       ColP := FColumns.Ptr(Col);
-      if not ColP^.CssWidth.IsPredefined then
+      if not ColP^.FixedCssWidth.IsPredefined then
       begin
-        if ColP^.CssWidth.Units = cssUnitsPercentage then
+        if ColP^.FixedCssWidth.Units = cssUnitsPercentage then
         begin
           FHasPercentColumns := True;
-          ColP^.Width := ColP^.CssWidth.CalcPercent(BlockWidth);
+          ColP^.Width := ColP^.FixedCssWidth.CalcPercent(BlockWidth) +
+            ColP^.CssWidthOffset;
         end else
-          ColP^.Width := ColP^.CssWidth.Val + ColP^.CssWidthOffset;
+          ColP^.Width := ColP^.FixedCssWidth.Val + ColP^.CssWidthOffset;
         FixedWidth := FixedWidth + ColP^.Width;
       end else
       begin
@@ -719,19 +744,55 @@ begin
         Inc(ColsNoWidth);
       end;
     end;
-    if (ColsNoWidth > 0) and (FixedWidth < BlockWidth) then
+    if FixedWidth < BlockWidth then
     begin
-      RemainingWidth := (BlockWidth - FixedWidth) / ColsNoWidth;
-      for Col := 0 to FColsCount - 1 do
+      if ColsNoWidth > 0 then
       begin
-        ColP := FColumns.Ptr(Col);
-        if ColP^.CssWidth.IsPredefined then
-          ColP^.Width := RemainingWidth;
+        RemainingWidth := (BlockWidth - FixedWidth) / ColsNoWidth;
+        for Col := 0 to FColsCount - 1 do
+        begin
+          ColP := FColumns.Ptr(Col);
+          if ColP^.FixedCssWidth.IsPredefined then
+            ColP^.Width := RemainingWidth;
+        end;
+      end
+      else
+      begin
+        // No auto columns: the extra width goes to the columns with a
+        // length width, or to the percentage ones if there are none,
+        // in proportion to their widths
+        HasLength := False;
+        for Col := 0 to FColsCount - 1 do
+          if FColumns[Col].FixedCssWidth.Units <> cssUnitsPercentage then
+            HasLength := True;
+        Scale := 0;
+        for Col := 0 to FColsCount - 1 do
+          if (FColumns[Col].FixedCssWidth.Units <> cssUnitsPercentage) =
+             HasLength then
+          begin
+            Scale := Scale + FColumns[Col].Width;
+            Inc(ColsNoWidth);
+          end;
+        for Col := 0 to FColsCount - 1 do
+        begin
+          ColP := FColumns.Ptr(Col);
+          if (ColP^.FixedCssWidth.Units <> cssUnitsPercentage) = HasLength then
+          begin
+            if Scale > 0 then
+              ColP^.Width := ColP^.Width +
+                (BlockWidth - FixedWidth) * (ColP^.Width / Scale)
+            else
+              ColP^.Width := (BlockWidth - FixedWidth) / ColsNoWidth;
+          end;
+        end;
       end;
-    end;
-    MinTableWidth := BlockWidth;
-    MaxTableWidth := BlockWidth;
-    Result := BlockWidth;
+      Result := BlockWidth;
+    end
+    else
+      // The table is wider than its width
+      Result := FixedWidth;
+    MinTableWidth := Result;
+    MaxTableWidth := Result;
     Exit;
   end;
 
