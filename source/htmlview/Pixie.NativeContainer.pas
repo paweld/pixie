@@ -82,6 +82,9 @@ type
     function LoadFromResource(const ResName: string): TPixieImageHandle;
     function ResolvePendingImage(const Key: string): TPixieImageHandle;
     procedure FetchAndInstallFontFace(Entry: TPixieFontFaceEntry);
+    function MatchFontFace(Registry: TPixieFontFaceRegistry;
+      const Family: string; Weight: Integer;
+      Style: TPixieFontStyle): TPixieFontFaceEntry;
   public
     constructor Create(ACanvas: TPixieCanvas);
     destructor Destroy; override;
@@ -873,13 +876,80 @@ end;
 // Font management
 // ---------------------------------------------------------------------------
 
+// Font matching distance of an @font-face entry (CSS Fonts 4, 5.2): style
+// first, then weight; lower is better
+function FontFaceDistance(Entry: TPixieFontFaceEntry; Weight: Integer;
+  Style: TPixieFontStyle): Integer;
+var
+  W: Integer;
+begin
+  W := Entry.Weight;
+  if W = Weight then
+    Result := 0
+  else if (Weight >= 400) and (Weight <= 500) then
+  begin
+    // Up to 500, then lighter, then heavier
+    if (W > Weight) and (W <= 500) then
+      Result := W - Weight
+    else if W < Weight then
+      Result := 1000 + Weight - W
+    else
+      Result := 2000 + W - Weight;
+  end
+  else if Weight < 400 then
+  begin
+    // Lighter first
+    if W < Weight then
+      Result := Weight - W
+    else
+      Result := 1000 + W - Weight;
+  end
+  else if W > Weight then
+    // Heavier first
+    Result := W - Weight
+  else
+    Result := 1000 + Weight - W;
+
+  if Entry.Style <> Style then
+    Inc(Result, 10000);
+end;
+
+// Best matching @font-face entry of the family, loaded; when it fails to
+// load, the next best one. Weight/style it lacks are synthesized by the canvas
+function TPixieNativeContainer.MatchFontFace(Registry: TPixieFontFaceRegistry;
+  const Family: string; Weight: Integer;
+  Style: TPixieFontStyle): TPixieFontFaceEntry;
+var
+  I, Distance, Best: Integer;
+  Entry: TPixieFontFaceEntry;
+begin
+  repeat
+    Result := nil;
+    Best := MaxInt;
+    for I := 0 to Registry.Entries.Count - 1 do
+    begin
+      Entry := Registry.Entries[I];
+      if Entry.LoadFailed or (Entry.Loaded and (Entry.InternalName = '')) or
+         not SameText(Entry.Family, Family) then Continue;
+      Distance := FontFaceDistance(Entry, Weight, Style);
+      if Distance < Best then
+      begin
+        Result := Entry;
+        Best := Distance;
+      end;
+    end;
+    if (Result <> nil) and not Result.Loaded then
+      FetchAndInstallFontFace(Result);
+  until (Result = nil) or (Result.Loaded and (Result.InternalName <> ''));
+end;
+
 function TPixieNativeContainer.CreateFont(
   const Descr: TPixieFontDescription; Doc: TObject;
   out Metrics: TPixieFontMetrics): PtrUInt;
 var
   Resolved: TPixieFontDescription;
   Registry: TPixieFontFaceRegistry;
-  I, J, Start, Len: Integer;
+  I, Start, Len: Integer;
   Part: string;
   Entry: TPixieFontFaceEntry;
 begin
@@ -889,7 +959,8 @@ begin
     Registry := TPixieDocument(Doc).FontFaceRegistry;
     if Registry.Entries.Count > 0 then
     begin
-      // Split family list, load matching @font-face fonts, substitute names
+      // Split family list; the first family with an @font-face entry is
+      // substituted with the name of its best matching font
       Len := Length(Descr.Family);
       Start := 1;
       for I := 1 to Len + 1 do
@@ -902,17 +973,11 @@ begin
             Part := Copy(Part, 2, Length(Part) - 2);
           Start := I + 1;
           if Part = '' then Continue;
-          for J := 0 to Registry.Entries.Count - 1 do
+          Entry := MatchFontFace(Registry, Part, Descr.Weight, Descr.Style);
+          if Entry <> nil then
           begin
-            Entry := Registry.Entries[J];
-            if not SameText(Entry.Family, Part) then Continue;
-            if not Entry.Loaded and not Entry.LoadFailed then
-              FetchAndInstallFontFace(Entry);
-            if Entry.Loaded and (Entry.InternalName <> '') then
-            begin
-              Resolved.Family := Entry.InternalName;
-              Break;
-            end;
+            Resolved.Family := Entry.InternalName;
+            Break;
           end;
         end;
       end;
