@@ -485,20 +485,38 @@ procedure TPixieTableGrid.DistributeWidthByField(AWidth: TPixiePixel;
   Start, End_: Integer; Field: TPixieColumnField);
 var
   ColsWidth, Add, AddedWidth: TPixiePixel;
-  Col: Integer;
+  Col, ColsCount, First: Integer;
+  AutoOnly: Boolean;
 begin
   if not ((Start >= 0) and (Start < FColsCount) and
           (End_ >= 0) and (End_ < FColsCount)) then
     Exit;
 
-  ColsWidth := 0;
+  // Auto columns take the width; columns with a CSS width only if
+  // there are no auto columns
+  AutoOnly := False;
   for Col := Start to End_ do
-    ColsWidth := ColsWidth + FColumns[Col].MaxWidth;
+    if FColumns[Col].CssWidth.IsPredefined then
+      AutoOnly := True;
 
-  Add := AWidth / (End_ - Start + 1);
+  ColsWidth := 0;
+  ColsCount := 0;
+  First := -1;
+  for Col := Start to End_ do
+    if (not AutoOnly) or FColumns[Col].CssWidth.IsPredefined then
+    begin
+      ColsWidth := ColsWidth + FColumns[Col].MaxWidth;
+      Inc(ColsCount);
+      if First < 0 then
+        First := Col;
+    end;
+
+  Add := AWidth / ColsCount;
   AddedWidth := 0;
   for Col := Start to End_ do
   begin
+    if AutoOnly and not FColumns[Col].CssWidth.IsPredefined then
+      Continue;
     if ColsWidth <> 0 then
       Add := AWidth * (FColumns[Col].MaxWidth / ColsWidth);
     AddedWidth := AddedWidth + Add;
@@ -506,8 +524,8 @@ begin
       GetColumnField(FColumns.Ptr(Col)^, Field) + Add);
   end;
   if AddedWidth < AWidth then
-    SetColumnField(FColumns.Ptr(Start)^, Field,
-      GetColumnField(FColumns.Ptr(Start)^, Field) + (AWidth - AddedWidth));
+    SetColumnField(FColumns.Ptr(First)^, Field,
+      GetColumnField(FColumns.Ptr(First)^, Field) + (AWidth - AddedWidth));
 end;
 
 procedure TPixieTableGrid.DistributeMaxWidth(AWidth: TPixiePixel;

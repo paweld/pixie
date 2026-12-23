@@ -454,8 +454,9 @@ var
   Col, Row: Integer;
   Cell: PPixieTableCell;
   CellWidth: TPixiePixel;
+  CellCssWidth: TPixieCssLength;
   SpanCol, SpanRow: Integer;
-  MinTotalWidth, MaxTotalWidth: TPixiePixel;
+  MinTotalWidth, MaxTotalWidth, Gap: TPixiePixel;
   TableWidth, MinTableWidth, MaxTableWidth: TPixiePixel;
   RowSpanFound: Boolean;
   H: TPixiePixel;
@@ -522,11 +523,15 @@ begin
         Cell := FGrid.GetCell(Col, Row);
         if (Cell <> nil) and (Cell^.El <> nil) then
         begin
-          ColRec := FGrid.GetColumn(Col);
-          if (not ColRec.CssWidth.IsPredefined) and
-             (ColRec.CssWidth.Units <> cssUnitsPercentage) then
+          // a spanning cell has its own width, not the column's
+          if Cell^.Colspan > 1 then
+            CellCssWidth := Cell^.CssWidth
+          else
+            CellCssWidth := FGrid.GetColumn(Col).CssWidth;
+          if (not CellCssWidth.IsPredefined) and
+             (CellCssWidth.Units <> cssUnitsPercentage) then
           begin
-            CellWidth := ColRec.CssWidth.CalcPercent(SelfSize.Width.Value);
+            CellWidth := CellCssWidth.CalcPercent(SelfSize.Width.Value);
             H := TPixieRenderItem(Cell^.El).Render(0, 0,
               SelfSize.NewWidth(CellWidth), FmtCtx);
             // CSS width is the content width (CSS 2.1, 17.5.2)
@@ -592,8 +597,14 @@ begin
         begin
           if I < FGrid.ColsCount then
           begin
-            MaxTotalWidth := MaxTotalWidth + FGrid.GetColumn(I).MaxWidth;
-            MinTotalWidth := MinTotalWidth + FGrid.GetColumn(I).MinWidth;
+            // spacing between the spanned columns is in the cell width
+            if SrcEl.Css.BorderCollapse = bcSeparate then
+              Gap := FBorderSpacingX
+            else
+              Gap := -Min(FGrid.GetColumn(I).BorderLeft,
+                FGrid.GetColumn(I - 1).BorderRight);
+            MaxTotalWidth := MaxTotalWidth + FGrid.GetColumn(I).MaxWidth + Gap;
+            MinTotalWidth := MinTotalWidth + FGrid.GetColumn(I).MinWidth + Gap;
           end;
         end;
         if MinTotalWidth < Cell^.MinWidth then
