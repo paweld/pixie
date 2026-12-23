@@ -183,11 +183,8 @@ var
   WeightVal: Integer;
 begin
   Result := nil;
-  Decls := TPixieCssRawDeclarationList.Create;
-  Rules := TPixieCssRawRuleList.Create(True);
+  PixieCssParseStyleBlockContents(BlockTokens, Decls, Rules);
   try
-    PixieCssParseStyleBlockContents(BlockTokens, Decls, Rules);
-
     Entry := TPixieFontFaceEntry.Create;
     Entry.BaseUrl := BaseUrl;
 
