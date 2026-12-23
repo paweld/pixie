@@ -730,9 +730,15 @@ begin
     if not ColP^.CssWidth.IsPredefined then
     begin
       if ColP^.CssWidth.Units = cssUnitsPercentage then
+      begin
         FHasPercentColumns := True;
-      ColP^.Width := ColP^.CssWidth.CalcPercent(BlockWidth);
-      if ColP^.Width < ColP^.MinWidth then
+        ColP^.Width := ColP^.CssWidth.CalcPercent(BlockWidth);
+        if ColP^.Width < ColP^.MinWidth then
+          ColP^.Width := ColP^.MinWidth;
+      end
+      else
+        // a length width is in the min width of the column's cells,
+        // limited by their min-width/max-width
         ColP^.Width := ColP^.MinWidth;
     end
     else

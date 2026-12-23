@@ -226,6 +226,33 @@ begin
   Table.FCollapsedBorders^ := Tb;
 end;
 
+// min-width/max-width of a cell (lengths only) limit its min and max widths;
+// max-width first, so min-width wins a conflict (CSS 2.1, 10.4)
+procedure ApplyCellMinMaxWidth(Cell: PPixieTableCell; CbWidth: TPixiePixel);
+var
+  El: TPixieRenderItem;
+  Offset, W: TPixiePixel;
+begin
+  El := TPixieRenderItem(Cell^.El);
+  Offset := 0;
+  if El.Css.BoxSizing <> bxBorderBox then
+    Offset := El.ContentOffsetWidth;
+  if (not El.Css.CssMaxWidth.IsPredefined) and
+     (El.Css.CssMaxWidth.Units <> cssUnitsPercentage) then
+  begin
+    W := El.Css.CssMaxWidth.CalcPercent(CbWidth) + Offset;
+    Cell^.MinWidth := Min(Cell^.MinWidth, W);
+    Cell^.MaxWidth := Min(Cell^.MaxWidth, W);
+  end;
+  if (not El.Css.CssMinWidth.IsPredefined) and
+     (El.Css.CssMinWidth.Units <> cssUnitsPercentage) then
+  begin
+    W := El.Css.CssMinWidth.CalcPercent(CbWidth) + Offset;
+    Cell^.MinWidth := Max(Cell^.MinWidth, W);
+    Cell^.MaxWidth := Max(Cell^.MaxWidth, W);
+  end;
+end;
+
 procedure ApplyColWidths(TableEl: TPixieElement; Grid: TPixieTableGrid);
 var
   I, J, ColIdx, Span, K, Code: Integer;
@@ -523,6 +550,7 @@ begin
               SelfSize.NewWidth(SelfSize.RenderWidth.Value - TableWidthSpacing,
                 SizeModeContent), FmtCtx);
           end;
+          ApplyCellMinMaxWidth(Cell, SelfSize.Width.Value);
         end;
       end;
     end;
