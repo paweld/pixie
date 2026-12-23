@@ -46,6 +46,8 @@ type
     ColCssWidth: TPixieCssLength; // width of a <col>, border-box
     CssWidthOfCol: Boolean; // CssWidth is ColCssWidth
     ColCssMinWidth: TPixieCssLength; // min-width of a <col>, border-box
+    CssWidthOfSpan: Boolean; // CssWidth is a share of a spanning cell's %
+    SpanSavedCssWidth: TPixieCssLength; // CssWidth before that share
     procedure Init;
     procedure InitWithWidths(AMinW, AMaxW: TPixiePixel);
   end;
@@ -132,6 +134,8 @@ type
     procedure DistributeMinWidth(AWidth: TPixiePixel; Start, End_: Integer);
     procedure DistributeWidth(AWidth: TPixiePixel; Start, End_: Integer);
     procedure DistributeBeyondMax(AWidth: TPixiePixel; Start, End_: Integer);
+    procedure DistributePercent(APercent: TPixiePixel; Start, End_: Integer);
+    procedure ClearSpanPercents;
     function CalcTableWidth(BlockWidth: TPixiePixel; IsAuto: Boolean;
       IsFixedLayout: Boolean;
       out MinTableWidth, MaxTableWidth: TPixiePixel): TPixiePixel;
@@ -223,6 +227,8 @@ begin
   ColCssWidth.SetPredef(0);
   CssWidthOfCol := False;
   ColCssMinWidth.SetPredef(0);
+  CssWidthOfSpan := False;
+  SpanSavedCssWidth.SetPredef(0);
 end;
 
 procedure TPixieTableColumn.InitWithWidths(AMinW, AMaxW: TPixiePixel);
@@ -241,6 +247,8 @@ begin
   ColCssWidth.SetPredef(0);
   CssWidthOfCol := False;
   ColCssMinWidth.SetPredef(0);
+  CssWidthOfSpan := False;
+  SpanSavedCssWidth.SetPredef(0);
 end;
 
 { TPixieTableCell }
@@ -717,6 +725,68 @@ begin
   begin
     ColP := FColumns.Ptr(LastAuto);
     ColP^.Width := ColP^.Width + (AWidth - AddedWidth);
+  end;
+end;
+
+// A percentage width of a spanning cell: the part not taken by spanned
+// percentage columns is shared by the other spanned columns in proportion
+// to their max widths, which become percentage columns
+procedure TPixieTableGrid.DistributePercent(APercent: TPixiePixel;
+  Start, End_: Integer);
+var
+  Col, ColsCount: Integer;
+  Sum, MaxSum, P: TPixiePixel;
+  ColP: PPixieTableColumn;
+begin
+  if not ((Start >= 0) and (Start < FColsCount) and
+          (End_ >= 0) and (End_ < FColsCount)) then
+    Exit;
+
+  Sum := 0;
+  MaxSum := 0;
+  ColsCount := 0;
+  for Col := Start to End_ do
+    if (not FColumns[Col].CssWidth.IsPredefined) and
+       (FColumns[Col].CssWidth.Units = cssUnitsPercentage) then
+      Sum := Sum + FColumns[Col].CssWidth.Val
+    else
+    begin
+      MaxSum := MaxSum + FColumns[Col].MaxWidth;
+      Inc(ColsCount);
+    end;
+  if (ColsCount = 0) or (Sum >= APercent) then
+    Exit;
+
+  for Col := Start to End_ do
+  begin
+    ColP := FColumns.Ptr(Col);
+    if (not ColP^.CssWidth.IsPredefined) and
+       (ColP^.CssWidth.Units = cssUnitsPercentage) then
+      Continue;
+    if MaxSum > 0 then
+      P := (APercent - Sum) * (ColP^.MaxWidth / MaxSum)
+    else
+      P := (APercent - Sum) / ColsCount;
+    ColP^.SpanSavedCssWidth := ColP^.CssWidth;
+    ColP^.CssWidth := TPixieCssLength.Create(P, cssUnitsPercentage);
+    ColP^.CssWidthOfSpan := True;
+  end;
+end;
+
+// Restores the column widths before DistributePercent
+procedure TPixieTableGrid.ClearSpanPercents;
+var
+  Col: Integer;
+  ColP: PPixieTableColumn;
+begin
+  for Col := 0 to FColsCount - 1 do
+  begin
+    ColP := FColumns.Ptr(Col);
+    if ColP^.CssWidthOfSpan then
+    begin
+      ColP^.CssWidth := ColP^.SpanSavedCssWidth;
+      ColP^.CssWidthOfSpan := False;
+    end;
   end;
 end;
 

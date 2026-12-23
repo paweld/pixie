@@ -633,6 +633,8 @@ begin
   FixedLayout := (SrcEl.Css.TableLayout = tlFixed) and
     (SelfSize.Width.ValueType <> cbcAuto);
   Collapse := SrcEl.Css.BorderCollapse <> bcSeparate;
+  // shares of percentages of spanning cells are calculated again below
+  FGrid.ClearSpanPercents;
 
   // Calculate table horizontal spacing
   TableWidthSpacing := 0;
@@ -777,6 +779,10 @@ begin
       Cell := FGrid.GetCell(Col, Row);
       if (Cell <> nil) and (Cell^.El <> nil) and (Cell^.Colspan > 1) then
       begin
+        if (not Cell^.CssWidth.IsPredefined) and
+           (Cell^.CssWidth.Units = cssUnitsPercentage) then
+          FGrid.DistributePercent(Cell^.CssWidth.Val, Col,
+            Min(Col + Cell^.Colspan, FGrid.ColsCount) - 1);
         MaxTotalWidth := FGrid.GetColumn(Col).MaxWidth;
         MinTotalWidth := FGrid.GetColumn(Col).MinWidth;
         for I := Col + 1 to Col + Cell^.Colspan - 1 do
