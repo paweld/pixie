@@ -692,6 +692,7 @@ var
   Col, LastAuto: Integer;
   ColP: PPixieTableColumn;
   TotalMax, Add, AddedWidth: TPixiePixel;
+  HasLength: Boolean;
 begin
   if not ((Start >= 0) and (Start < FColsCount) and
           (End_ >= 0) and (End_ < FColsCount)) then
@@ -706,7 +707,44 @@ begin
       TotalMax := TotalMax + FColumns[Col].MaxWidth;
     end;
 
-  if (LastAuto < 0) or (TotalMax <= 0) then
+  if LastAuto < 0 then
+  begin
+    // No auto columns: the columns with a length width, or the percentage
+    // ones if there are none, grow in proportion to their widths
+    HasLength := False;
+    for Col := Start to End_ do
+      if FColumns[Col].CssWidth.Units <> cssUnitsPercentage then
+        HasLength := True;
+    TotalMax := 0;
+    for Col := Start to End_ do
+      if (FColumns[Col].CssWidth.Units <> cssUnitsPercentage) = HasLength then
+      begin
+        LastAuto := Col;
+        TotalMax := TotalMax + FColumns[Col].Width;
+      end;
+    if TotalMax <= 0 then
+    begin
+      DistributeWidth(AWidth, Start, End_);
+      Exit;
+    end;
+    AddedWidth := 0;
+    for Col := Start to End_ do
+      if (FColumns[Col].CssWidth.Units <> cssUnitsPercentage) = HasLength then
+      begin
+        Add := AWidth * (FColumns[Col].Width / TotalMax);
+        ColP := FColumns.Ptr(Col);
+        ColP^.Width := ColP^.Width + Add;
+        AddedWidth := AddedWidth + Add;
+      end;
+    if AddedWidth < AWidth then
+    begin
+      ColP := FColumns.Ptr(LastAuto);
+      ColP^.Width := ColP^.Width + (AWidth - AddedWidth);
+    end;
+    Exit;
+  end;
+
+  if TotalMax <= 0 then
   begin
     DistributeWidth(AWidth, Start, End_);
     Exit;
@@ -884,6 +922,43 @@ begin
     MinTableWidth := Result;
     MaxTableWidth := Result;
     Exit;
+  end;
+
+  if IsAuto then
+  begin
+    // Percentage columns: an auto table is as wide as needed for each of
+    // them to get its percentage at its max width, and for the other
+    // columns to fit in the remaining percentage
+    Percent := 0;
+    MaxW := 0;
+    MinW := 0;
+    FixedWidth := 0;
+    NeededBase := 0;
+    for Col := 0 to FColsCount - 1 do
+    begin
+      ColP := FColumns.Ptr(Col);
+      MinW := MinW + ColP^.MinWidth;
+      MaxW := MaxW + ColP^.MaxWidth;
+      if (not ColP^.CssWidth.IsPredefined) and
+         (ColP^.CssWidth.Units = cssUnitsPercentage) then
+      begin
+        Percent := Percent + ColP^.CssWidth.Val;
+        if ColP^.CssWidth.Val > 0 then
+          NeededBase := Max(NeededBase,
+            ColP^.MaxWidth * 100 / ColP^.CssWidth.Val);
+      end
+      else
+        FixedWidth := FixedWidth + ColP^.MaxWidth;
+    end;
+    if Percent > 0 then
+    begin
+      if Percent < 100 then
+        NeededBase := Max(NeededBase, FixedWidth * 100 / (100 - Percent))
+      else if FixedWidth > 0 then
+        NeededBase := BlockWidth;
+      BlockWidth := Min(BlockWidth, Max(MinW, Max(MaxW, NeededBase)));
+      IsAuto := False;
+    end;
   end;
 
   CurWidth := 0;
