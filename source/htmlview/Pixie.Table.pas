@@ -40,6 +40,7 @@ type
     Left: TPixiePixel;
     Right: TPixiePixel;
     CssWidth: TPixieCssLength;
+    CssWidthOffset: TPixiePixel; // padding + borders added to a CSS width
     procedure Init;
     procedure InitWithWidths(AMinW, AMaxW: TPixiePixel);
   end;
@@ -208,6 +209,7 @@ begin
   Left := 0;
   Right := 0;
   CssWidth.SetPredef(0);
+  CssWidthOffset := 0;
 end;
 
 procedure TPixieTableColumn.InitWithWidths(AMinW, AMaxW: TPixiePixel);
@@ -220,6 +222,7 @@ begin
   Left := 0;
   Right := 0;
   CssWidth.SetPredef(0);
+  CssWidthOffset := 0;
 end;
 
 { TPixieTableCell }
@@ -690,7 +693,7 @@ begin
           FHasPercentColumns := True;
           ColP^.Width := ColP^.CssWidth.CalcPercent(BlockWidth);
         end else
-          ColP^.Width := ColP^.CssWidth.Val;
+          ColP^.Width := ColP^.CssWidth.Val + ColP^.CssWidthOffset;
         FixedWidth := FixedWidth + ColP^.Width;
       end else
       begin

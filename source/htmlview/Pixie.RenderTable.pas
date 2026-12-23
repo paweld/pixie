@@ -502,6 +502,10 @@ begin
             CellWidth := ColRec.CssWidth.CalcPercent(SelfSize.Width.Value);
             H := TPixieRenderItem(Cell^.El).Render(0, 0,
               SelfSize.NewWidth(CellWidth), FmtCtx);
+            // CSS width is the content width (CSS 2.1, 17.5.2)
+            if TPixieRenderItem(Cell^.El).Css.BoxSizing <> bxBorderBox then
+              CellWidth := CellWidth +
+                TPixieRenderItem(Cell^.El).ContentOffsetWidth;
             Cell^.MinWidth := Max(CellWidth, H);
             Cell^.MaxWidth := Cell^.MinWidth;
             TPixieRenderItem(Cell^.El).FPos.Width :=
@@ -530,6 +534,7 @@ begin
     ColRec := FGrid.GetColumn(Col);
     ColRec.MaxWidth := 0;
     ColRec.MinWidth := 0;
+    ColRec.CssWidthOffset := 0;
     for Row := 0 to FGrid.RowsCount - 1 do
     begin
       Cell := FGrid.GetCell(Col, Row);
@@ -537,6 +542,9 @@ begin
       begin
         ColRec.MaxWidth := Max(ColRec.MaxWidth, Cell^.MaxWidth);
         ColRec.MinWidth := Max(ColRec.MinWidth, Cell^.MinWidth);
+        if TPixieRenderItem(Cell^.El).Css.BoxSizing <> bxBorderBox then
+          ColRec.CssWidthOffset := Max(ColRec.CssWidthOffset,
+            TPixieRenderItem(Cell^.El).ContentOffsetWidth);
       end;
     end;
     FGrid.SetColumn(Col, ColRec);
