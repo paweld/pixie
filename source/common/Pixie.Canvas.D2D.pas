@@ -85,6 +85,8 @@ type
     function FindFontMetrics(const Family: UnicodeString;
       Weight: TDwriteFontWeight; Style: TDwriteFontStyle;
       out FM: TDwriteFontMetrics): Boolean;
+    function FillSnappedSide(const Border: TPixieBorder;
+      const M: TD2d1Matrix3x2F; L, T, R, B: Single): Boolean;
     procedure DrawBorderSide(const Border: TPixieBorder;
       X1, Y1, X2, Y2: Single);
     function LoadSvgImage(const Path: string): TPixieImageHandle;
@@ -1027,6 +1029,29 @@ begin
       FBrush, Border.Width, nil);
 end;
 
+// Fills a border side given in device pixels without anti-aliasing.
+// Returns False for styles that must be stroked (dotted, dashed, double).
+function TPixieD2DCanvas.FillSnappedSide(const Border: TPixieBorder;
+  const M: TD2d1Matrix3x2F; L, T, R, B: Single): Boolean;
+var
+  Rc: TD2d1RectF;
+begin
+  Result := False;
+  if (Border.Width <= 0) or (Border.Style in [bsNone, bsHidden, bsDotted,
+     bsDashed, bsDouble]) then
+    Exit;
+  // Device pixels to local coordinates
+  Rc.left := (L - M.dx) / M.m11;
+  Rc.right := (R - M.dx) / M.m11;
+  Rc.top := (T - M.dy) / M.m22;
+  Rc.bottom := (B - M.dy) / M.m22;
+  FBrush.SetColor(ToColorF(Border.Color));
+  FTarget.SetAntialiasMode(D2D1_ANTIALIAS_MODE_ALIASED);
+  FTarget.FillRectangle(@Rc, FBrush);
+  FTarget.SetAntialiasMode(D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
+  Result := True;
+end;
+
 procedure TPixieD2DCanvas.DrawBorders(const Borders: TPixieBorders;
   const Pos: TPixiePosition; IsRoot: Boolean);
 var
@@ -1034,6 +1059,9 @@ var
   Geom: ID2D1PathGeometry;
   Resolved: TPixieBorders;
   B: ^TPixieBorders;
+  M: TD2d1Matrix3x2F;
+  Snap: Boolean;
+  DL, DT, DR, DB: Single;
 begin
   if FTarget = nil then Exit;
   if not Borders.IsVisible then Exit;
@@ -1066,25 +1094,42 @@ begin
     end;
   end;
 
+  // Snap the box to device pixels and fill solid sides inwards from its
+  // edges, so thin borders stay crisp and corners meet exactly
+  FTarget.GetTransform(M);
+  Snap := (M.m12 = 0) and (M.m21 = 0) and (M.m11 > 0) and (M.m22 > 0);
+  DL := Floor(X * M.m11 + M.dx + 0.5);
+  DR := Floor((X + W) * M.m11 + M.dx + 0.5);
+  DT := Floor(Y * M.m22 + M.dy + 0.5);
+  DB := Floor((Y + H) * M.m22 + M.dy + 0.5);
+
   // Top
-  DrawBorderSide(B^.Top,
-    X, Y + B^.Top.Width / 2,
-    X + W, Y + B^.Top.Width / 2);
+  if not (Snap and FillSnappedSide(B^.Top, M, DL, DT, DR,
+     DT + Max(1, Round(B^.Top.Width * M.m22)))) then
+    DrawBorderSide(B^.Top,
+      X, Y + B^.Top.Width / 2,
+      X + W, Y + B^.Top.Width / 2);
 
   // Right
-  DrawBorderSide(B^.Right,
-    X + W - B^.Right.Width / 2, Y,
-    X + W - B^.Right.Width / 2, Y + H);
+  if not (Snap and FillSnappedSide(B^.Right, M,
+     DR - Max(1, Round(B^.Right.Width * M.m11)), DT, DR, DB)) then
+    DrawBorderSide(B^.Right,
+      X + W - B^.Right.Width / 2, Y,
+      X + W - B^.Right.Width / 2, Y + H);
 
   // Bottom
-  DrawBorderSide(B^.Bottom,
-    X, Y + H - B^.Bottom.Width / 2,
-    X + W, Y + H - B^.Bottom.Width / 2);
+  if not (Snap and FillSnappedSide(B^.Bottom, M, DL,
+     DB - Max(1, Round(B^.Bottom.Width * M.m22)), DR, DB)) then
+    DrawBorderSide(B^.Bottom,
+      X, Y + H - B^.Bottom.Width / 2,
+      X + W, Y + H - B^.Bottom.Width / 2);
 
   // Left
-  DrawBorderSide(B^.Left,
-    X + B^.Left.Width / 2, Y,
-    X + B^.Left.Width / 2, Y + H);
+  if not (Snap and FillSnappedSide(B^.Left, M, DL, DT,
+     DL + Max(1, Round(B^.Left.Width * M.m11)), DB)) then
+    DrawBorderSide(B^.Left,
+      X + B^.Left.Width / 2, Y,
+      X + B^.Left.Width / 2, Y + H);
 end;
 
 // ---------------------------------------------------------------------------
