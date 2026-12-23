@@ -390,7 +390,7 @@ end;
 
 procedure ApplyColWidths(TableEl: TPixieElement; Grid: TPixieTableGrid);
 var
-  I, J, ColIdx, Span: Integer;
+  I, J, K, ColIdx, Span: Integer;
   Child, ColEl: TPixieElement;
   GroupLen: TPixieCssLength;
   HasCols: Boolean;
@@ -444,6 +444,8 @@ begin
         SetWidth(ColElWidth(ColEl))
       else
         SetWidth(GroupLen);
+      for K := ColIdx to Min(ColIdx + Span, Grid.ColsCount) - 1 do
+        Grid.GetColumnPtr(K)^.ColCssMinWidth := ColEl.Css.CssMinWidth;
 
       ColIdx := ColIdx + Span;
     end;
@@ -605,7 +607,7 @@ var
   Col, Row: Integer;
   Cell: PPixieTableCell;
   CellWidth: TPixiePixel;
-  CellCssWidth, ColCssWidth: TPixieCssLength;
+  CellCssWidth, ColCssWidth, ColMinWidth: TPixieCssLength;
   SpanCol, SpanRow: Integer;
   MinTotalWidth, MaxTotalWidth, Gap: TPixiePixel;
   TableWidth, MinTableWidth, MaxTableWidth: TPixiePixel;
@@ -729,6 +731,15 @@ begin
                 SizeModeContent), FmtCtx);
           end;
           ApplyCellMinMaxWidth(Cell, SelfSize.Width.Value, Collapse);
+          // min-width of a <col> is a border-box min width of its cells
+          ColMinWidth := FGrid.GetColumn(Col).ColCssMinWidth;
+          if (Cell^.Colspan <= 1) and (not ColMinWidth.IsPredefined) and
+             (ColMinWidth.Units <> cssUnitsPercentage) then
+          begin
+            CellWidth := ColMinWidth.Val + BorderBoxOffsetX(Cell, Collapse);
+            Cell^.MinWidth := Max(Cell^.MinWidth, CellWidth);
+            Cell^.MaxWidth := Max(Cell^.MaxWidth, CellWidth);
+          end;
         end;
       end;
     end;

@@ -45,6 +45,7 @@ type
     FixedCell: Pointer; // first-row cell that sets FixedCssWidth
     ColCssWidth: TPixieCssLength; // width of a <col>, border-box
     CssWidthOfCol: Boolean; // CssWidth is ColCssWidth
+    ColCssMinWidth: TPixieCssLength; // min-width of a <col>, border-box
     procedure Init;
     procedure InitWithWidths(AMinW, AMaxW: TPixiePixel);
   end;
@@ -221,6 +222,7 @@ begin
   FixedCell := nil;
   ColCssWidth.SetPredef(0);
   CssWidthOfCol := False;
+  ColCssMinWidth.SetPredef(0);
 end;
 
 procedure TPixieTableColumn.InitWithWidths(AMinW, AMaxW: TPixiePixel);
@@ -238,6 +240,7 @@ begin
   FixedCell := nil;
   ColCssWidth.SetPredef(0);
   CssWidthOfCol := False;
+  ColCssMinWidth.SetPredef(0);
 end;
 
 { TPixieTableCell }
@@ -748,6 +751,12 @@ begin
             ColP^.CssWidthOffset;
         end else
           ColP^.Width := ColP^.FixedCssWidth.Val + ColP^.CssWidthOffset;
+        // min-width of a <col> limits its width
+        if (ColP^.FixedCell = nil) and
+           (not ColP^.ColCssMinWidth.IsPredefined) and
+           (ColP^.ColCssMinWidth.Units <> cssUnitsPercentage) then
+          ColP^.Width := Max(ColP^.Width,
+            ColP^.ColCssMinWidth.Val + ColP^.CssWidthOffset);
         FixedWidth := FixedWidth + ColP^.Width;
       end else
       begin
