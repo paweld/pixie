@@ -10,17 +10,26 @@ interface
 
 uses
   Math,
-  Pixie.Types, Pixie.CssLength, Pixie.CssProperties,
+  Pixie.Types, Pixie.CssLength, Pixie.CssProperties, Pixie.Borders,
   Pixie.Element, Pixie.FormattingContext,
   Pixie.Container, Pixie.RenderItem, Pixie.Table;
 
 type
+  TPixieBorderArray = array of TPixieBorder;
+
   { TPixieRenderTable }
   TPixieRenderTable = class(TPixieRenderItem)
   protected
     FGrid: TPixieTableGrid;
     FBorderSpacingX: TPixiePixel;
     FBorderSpacingY: TPixiePixel;
+    // border-collapse: borders of the grid line segments, painted by the
+    // table; (ColsCount + 1) vertical ones per row, ColsCount horizontal
+    // ones per line
+    FVertBorders: TPixieBorderArray;
+    FHorzBorders: TPixieBorderArray;
+    procedure DrawCollapsedBorders(Hdc: PtrUInt; X, Y: TPixiePixel;
+      Clip: PPixiePosition);
     function _Render(X, Y: TPixiePixel;
       const CbContext: TPixieContainingBlockContext;
       FmtCtx: TPixieFormattingContext;
@@ -61,35 +70,8 @@ implementation
 
 uses
   SysUtils,
-  Pixie.StringId, Pixie.Utils, Pixie.Borders,
+  Pixie.StringId, Pixie.Utils,
   Pixie.Document;
-
-// Cell covering the grid slot, also when the slot is spanned; C, R is the
-// slot where the cell starts
-function CellAt(Grid: TPixieTableGrid; Col, Row: Integer;
-  out C, R: Integer): TPixieRenderItem;
-var
-  CC, RR: Integer;
-  PC: PPixieTableCell;
-begin
-  Result := nil;
-  C := -1;
-  R := -1;
-  if (Col < 0) or (Col >= Grid.ColsCount) or
-     (Row < 0) or (Row >= Grid.RowsCount) then Exit;
-  for RR := Row downto 0 do
-    for CC := Col downto 0 do
-    begin
-      PC := Grid.GetCell(CC, RR);
-      if (PC^.El <> nil) and (CC + PC^.Colspan > Col) and
-         (RR + PC^.Rowspan > Row) then
-      begin
-        C := CC;
-        R := RR;
-        Exit(TPixieRenderItem(PC^.El));
-      end;
-    end;
-end;
 
 // Border conflict resolution (CSS 2.1, 17.6.2.1): True when A wins over B.
 // Hidden wins, then the wider border, then the style; A wins other ties
@@ -226,219 +208,152 @@ begin
   end;
 end;
 
-// Borders of the cell that starts in the slot with the borders of its rows
-// and columns on its edges; on ties the cell wins over a row, a row over a
-// column (CSS 2.1, 17.6.2.1)
-function CellBorders(Grid: TPixieTableGrid;
-  const Rows, Cols: TPixieBordersArray; Col, Row: Integer): TPixieBorders;
-var
-  PC: PPixieTableCell;
-  K, Last, LastRow: Integer;
-begin
-  PC := Grid.GetCell(Col, Row);
-  Result.Init;
-  Result.InitFromCss(TPixieRenderItem(PC^.El).Css.CssBorders);
-  Last := Min(Col + PC^.Colspan, Grid.ColsCount) - 1;
-  LastRow := Min(Row + PC^.Rowspan, Grid.RowsCount) - 1;
-  for K := Row to LastRow do
-  begin
-    if Col = 0 then
-      Result.Left := CollapsedBorder(Result.Left, Rows[K].Left);
-    if Last = Grid.ColsCount - 1 then
-      Result.Right := CollapsedBorder(Result.Right, Rows[K].Right);
-  end;
-  Result.Top := CollapsedBorder(Result.Top, Rows[Row].Top);
-  Result.Bottom := CollapsedBorder(Result.Bottom, Rows[LastRow].Bottom);
-
-  Result.Left := CollapsedBorder(Result.Left, Cols[Col].Left);
-  Result.Right := CollapsedBorder(Result.Right, Cols[Last].Right);
-  for K := Col to Last do
-  begin
-    if Row = 0 then
-      Result.Top := CollapsedBorder(Result.Top, Cols[K].Top);
-    if Row + PC^.Rowspan >= Grid.RowsCount then
-      Result.Bottom := CollapsedBorder(Result.Bottom, Cols[K].Bottom);
-  end;
-end;
-
-// border-collapse: every border is painted once. The borders of a cell are
-// its own and those of its rows and columns (CellBorders). A border between
-// two cells is painted by the right or lower cell, with the border that wins
-// the conflict. An edge of the table is painted by the table when its border
-// wins over all cells along the edge, otherwise by the cells.
-// A cell's box holds half of the borders around it, the table's box half of
-// the widest border along each of its edges (CSS 2.1, 17.6.2)
-procedure ResolveCollapsedBorders(Table: TPixieRenderItem;
+// border-collapse (CSS 2.1, 17.6.2): the borders of the cells, rows, row
+// groups, columns, column groups and the table conflict on each segment of
+// the grid lines, a segment being one row or one column long. The winning
+// border is painted once, centered on the line, by the table
+// (DrawCollapsedBorders). On ties a cell wins over a row, a row over a
+// column, a column over the table, and the left or upper element over the
+// other. A cell's box holds half of the widest segment on each of its sides,
+// the table's box half of the widest segment along each of its edges
+procedure ResolveCollapsedBorders(Table: TPixieRenderTable;
   Grid: TPixieTableGrid);
 var
-  Col, Row: Integer;
+  ColsCount, RowsCount, C, R, I, J, Last, LastRow, A, B: Integer;
   PC: PPixieTableCell;
-  Cell, Other: TPixieRenderItem;
-  Own, Nb, Tb: TPixieBorders;
-  TableL, TableT, TableR, TableB: Boolean;
-  AtL, AtT, AtR, AtB: Boolean;
-  WL, WT, WR, WB: TPixiePixel;
-  Half: TPixieMargins;
-  C, R: Integer;
-  Rows, Cols: TPixieBordersArray;
+  Cell: TPixieRenderItem;
+  Rows, Cols, Cells: TPixieBordersArray;
+  Owner: array of Integer;
+  Tb, None: TPixieBorders;
+  Bdr: TPixieBorder;
+  CellHalf, Half: TPixieMargins;
 begin
-  if Grid.RowsCount = 0 then Exit;
-  Half.Init;
+  ColsCount := Grid.ColsCount;
+  RowsCount := Grid.RowsCount;
+  if (ColsCount = 0) or (RowsCount = 0) then Exit;
   GetRowBorders(Grid, Rows);
-  GetColumnBorders(Table.SrcEl, Grid.ColsCount, Cols);
+  GetColumnBorders(Table.SrcEl, ColsCount, Cols);
   Tb.Init;
   Tb.InitFromCss(Table.Css.CssBorders);
+  None.Init;
 
-  // Table edges where the table border wins (cells win ties)
-  TableL := True;
-  TableT := True;
-  TableR := True;
-  TableB := True;
-  for Row := 0 to Grid.RowsCount - 1 do
-    for Col := 0 to Grid.ColsCount - 1 do
+  // Owner: the slot where the cell covering a slot starts, -1 if none
+  SetLength(Owner, ColsCount * RowsCount);
+  SetLength(Cells, ColsCount * RowsCount);
+  for I := 0 to High(Owner) do
+    Owner[I] := -1;
+  for R := 0 to RowsCount - 1 do
+    for C := 0 to ColsCount - 1 do
     begin
-      PC := Grid.GetCell(Col, Row);
+      PC := Grid.GetCell(C, R);
       if PC^.El = nil then Continue;
-      Own := CellBorders(Grid, Rows, Cols, Col, Row);
-      if Col = 0 then
-        TableL := TableL and not BorderWins(Own.Left, Tb.Left);
-      if Row = 0 then
-        TableT := TableT and not BorderWins(Own.Top, Tb.Top);
-      if Col + PC^.Colspan >= Grid.ColsCount then
-        TableR := TableR and not BorderWins(Own.Right, Tb.Right);
-      if Row + PC^.Rowspan >= Grid.RowsCount then
-        TableB := TableB and not BorderWins(Own.Bottom, Tb.Bottom);
+      Cells[R * ColsCount + C].Init;
+      Cells[R * ColsCount + C].InitFromCss(
+        TPixieRenderItem(PC^.El).Css.CssBorders);
+      for J := R to Min(R + PC^.Rowspan, RowsCount) - 1 do
+        for I := C to Min(C + PC^.Colspan, ColsCount) - 1 do
+          Owner[J * ColsCount + I] := R * ColsCount + C;
     end;
 
-  for Row := 0 to Grid.RowsCount - 1 do
-    for Col := 0 to Grid.ColsCount - 1 do
+  // Vertical segments: line I, row R; A is the cell on the left, B the one
+  // on the right
+  SetLength(Table.FVertBorders, (ColsCount + 1) * RowsCount);
+  for R := 0 to RowsCount - 1 do
+    for I := 0 to ColsCount do
     begin
-      PC := Grid.GetCell(Col, Row);
+      A := -1;
+      B := -1;
+      if I > 0 then A := Owner[R * ColsCount + I - 1];
+      if I < ColsCount then B := Owner[R * ColsCount + I];
+      Bdr.Init;
+      if A <> B then
+      begin
+        if A >= 0 then Bdr := CollapsedBorder(Bdr, Cells[A].Right);
+        if B >= 0 then Bdr := CollapsedBorder(Bdr, Cells[B].Left);
+        if I = 0 then Bdr := CollapsedBorder(Bdr, Rows[R].Left);
+        if I = ColsCount then Bdr := CollapsedBorder(Bdr, Rows[R].Right);
+        if I > 0 then Bdr := CollapsedBorder(Bdr, Cols[I - 1].Right);
+        if I < ColsCount then Bdr := CollapsedBorder(Bdr, Cols[I].Left);
+        if I = 0 then Bdr := CollapsedBorder(Bdr, Tb.Left);
+        if I = ColsCount then Bdr := CollapsedBorder(Bdr, Tb.Right);
+      end;
+      Table.FVertBorders[R * (ColsCount + 1) + I] := Bdr;
+    end;
+
+  // Horizontal segments: line J, column C; A is the cell above, B the one
+  // below
+  SetLength(Table.FHorzBorders, ColsCount * (RowsCount + 1));
+  for J := 0 to RowsCount do
+    for C := 0 to ColsCount - 1 do
+    begin
+      A := -1;
+      B := -1;
+      if J > 0 then A := Owner[(J - 1) * ColsCount + C];
+      if J < RowsCount then B := Owner[J * ColsCount + C];
+      Bdr.Init;
+      if A <> B then
+      begin
+        if A >= 0 then Bdr := CollapsedBorder(Bdr, Cells[A].Bottom);
+        if B >= 0 then Bdr := CollapsedBorder(Bdr, Cells[B].Top);
+        if J > 0 then Bdr := CollapsedBorder(Bdr, Rows[J - 1].Bottom);
+        if J < RowsCount then Bdr := CollapsedBorder(Bdr, Rows[J].Top);
+        if J = 0 then Bdr := CollapsedBorder(Bdr, Cols[C].Top);
+        if J = RowsCount then Bdr := CollapsedBorder(Bdr, Cols[C].Bottom);
+        if J = 0 then Bdr := CollapsedBorder(Bdr, Tb.Top);
+        if J = RowsCount then Bdr := CollapsedBorder(Bdr, Tb.Bottom);
+      end;
+      Table.FHorzBorders[J * ColsCount + C] := Bdr;
+    end;
+
+  for R := 0 to RowsCount - 1 do
+    for C := 0 to ColsCount - 1 do
+    begin
+      PC := Grid.GetCell(C, R);
       if PC^.El = nil then Continue;
       Cell := TPixieRenderItem(PC^.El);
-      Own := CellBorders(Grid, Rows, Cols, Col, Row);
-      AtL := Col = 0;
-      AtT := Row = 0;
-      AtR := Col + PC^.Colspan >= Grid.ColsCount;
-      AtB := Row + PC^.Rowspan >= Grid.RowsCount;
-
-      if AtL then
+      Last := Min(C + PC^.Colspan, ColsCount) - 1;
+      LastRow := Min(R + PC^.Rowspan, RowsCount) - 1;
+      CellHalf.Init;
+      for J := R to LastRow do
       begin
-        if TableL then
-        begin
-          WL := UsedBorderWidth(Tb.Left);
-          Own.Left.Width := 0;
-        end
-        else
-          Own.Left := CollapsedBorder(Own.Left, Tb.Left);
-      end
-      else
-      begin
-        Other := CellAt(Grid, Col - 1, Row, C, R);
-        if Other <> nil then
-        begin
-          Nb := CellBorders(Grid, Rows, Cols, C, R);
-          Own.Left := CollapsedBorder(Nb.Right, Own.Left);
-        end;
+        CellHalf.Left := Max(CellHalf.Left, UsedBorderWidth(
+          Table.FVertBorders[J * (ColsCount + 1) + C]) / 2);
+        CellHalf.Right := Max(CellHalf.Right, UsedBorderWidth(
+          Table.FVertBorders[J * (ColsCount + 1) + Last + 1]) / 2);
       end;
-      if not (AtL and TableL) then
-        WL := UsedBorderWidth(Own.Left);
-
-      if AtT then
+      for I := C to Last do
       begin
-        if TableT then
-        begin
-          WT := UsedBorderWidth(Tb.Top);
-          Own.Top.Width := 0;
-        end
-        else
-          Own.Top := CollapsedBorder(Own.Top, Tb.Top);
-      end
-      else
-      begin
-        Other := CellAt(Grid, Col, Row - 1, C, R);
-        if Other <> nil then
-        begin
-          Nb := CellBorders(Grid, Rows, Cols, C, R);
-          Own.Top := CollapsedBorder(Nb.Bottom, Own.Top);
-        end;
-      end;
-      if not (AtT and TableT) then
-        WT := UsedBorderWidth(Own.Top);
-
-      if AtR then
-      begin
-        if TableR then
-        begin
-          WR := UsedBorderWidth(Tb.Right);
-          Own.Right.Width := 0;
-        end
-        else
-        begin
-          Own.Right := CollapsedBorder(Own.Right, Tb.Right);
-          WR := UsedBorderWidth(Own.Right);
-        end;
-      end
-      else
-      begin
-        WR := UsedBorderWidth(Own.Right);
-        Other := CellAt(Grid, Col + PC^.Colspan, Row, C, R);
-        if Other <> nil then
-        begin
-          Nb := CellBorders(Grid, Rows, Cols, C, R);
-          WR := UsedBorderWidth(CollapsedBorder(Own.Right, Nb.Left));
-          Own.Right.Width := 0;
-        end;
-      end;
-
-      if AtB then
-      begin
-        if TableB then
-        begin
-          WB := UsedBorderWidth(Tb.Bottom);
-          Own.Bottom.Width := 0;
-        end
-        else
-        begin
-          Own.Bottom := CollapsedBorder(Own.Bottom, Tb.Bottom);
-          WB := UsedBorderWidth(Own.Bottom);
-        end;
-      end
-      else
-      begin
-        WB := UsedBorderWidth(Own.Bottom);
-        Other := CellAt(Grid, Col, Row + PC^.Rowspan, C, R);
-        if Other <> nil then
-        begin
-          Nb := CellBorders(Grid, Rows, Cols, C, R);
-          WB := UsedBorderWidth(CollapsedBorder(Own.Bottom, Nb.Top));
-          Own.Bottom.Width := 0;
-        end;
+        CellHalf.Top := Max(CellHalf.Top, UsedBorderWidth(
+          Table.FHorzBorders[R * ColsCount + I]) / 2);
+        CellHalf.Bottom := Max(CellHalf.Bottom, UsedBorderWidth(
+          Table.FHorzBorders[(LastRow + 1) * ColsCount + I]) / 2);
       end;
       if Cell.FHalfBorders = nil then
         New(Cell.FHalfBorders);
-      Cell.FHalfBorders^.Left := WL / 2;
-      Cell.FHalfBorders^.Top := WT / 2;
-      Cell.FHalfBorders^.Right := WR / 2;
-      Cell.FHalfBorders^.Bottom := WB / 2;
-      Cell.FBorders := Cell.FHalfBorders^;
-      if AtL then Half.Left := Max(Half.Left, WL / 2);
-      if AtT then Half.Top := Max(Half.Top, WT / 2);
-      if AtR then Half.Right := Max(Half.Right, WR / 2);
-      if AtB then Half.Bottom := Max(Half.Bottom, WB / 2);
-
+      Cell.FHalfBorders^ := CellHalf;
+      Cell.FBorders := CellHalf;
       if Cell.FCollapsedBorders = nil then
         New(Cell.FCollapsedBorders);
-      Cell.FCollapsedBorders^ := Own;
+      Cell.FCollapsedBorders^ := None;
     end;
 
-  if not TableL then Tb.Left.Width := 0;
-  if not TableT then Tb.Top.Width := 0;
-  if not TableR then Tb.Right.Width := 0;
-  if not TableB then Tb.Bottom.Width := 0;
+  Half.Init;
+  for R := 0 to RowsCount - 1 do
+  begin
+    Half.Left := Max(Half.Left,
+      UsedBorderWidth(Table.FVertBorders[R * (ColsCount + 1)]) / 2);
+    Half.Right := Max(Half.Right, UsedBorderWidth(
+      Table.FVertBorders[R * (ColsCount + 1) + ColsCount]) / 2);
+  end;
+  for C := 0 to ColsCount - 1 do
+  begin
+    Half.Top := Max(Half.Top, UsedBorderWidth(Table.FHorzBorders[C]) / 2);
+    Half.Bottom := Max(Half.Bottom, UsedBorderWidth(
+      Table.FHorzBorders[RowsCount * ColsCount + C]) / 2);
+  end;
   if Table.FCollapsedBorders = nil then
     New(Table.FCollapsedBorders);
-  Table.FCollapsedBorders^ := Tb;
+  Table.FCollapsedBorders^ := None;
   if Table.FHalfBorders = nil then
     New(Table.FHalfBorders);
   Table.FHalfBorders^ := Half;
@@ -721,6 +636,8 @@ begin
     Doc := TPixieDocument(SrcEl.GetDocument);
     FBorderSpacingX := Doc.ToPixels(SrcEl.Css.CssBorderSpacingX, Fm, 0);
     FBorderSpacingY := Doc.ToPixels(SrcEl.Css.CssBorderSpacingY, Fm, 0);
+    FVertBorders := nil;
+    FHorzBorders := nil;
   end
   else
   begin
@@ -1276,6 +1193,139 @@ begin
           Hdc, P.X, P.Y, Clip, Flag, ZIndex);
       end;
     end;
+  end;
+
+  if (Flag = dfBlock) and (FVertBorders <> nil) then
+    DrawCollapsedBorders(Hdc, P.X, P.Y, Clip);
+end;
+
+// --- DrawCollapsedBorders ---
+// Paints the borders of the grid line segments, weaker borders first, so
+// that the stronger border is on top where segments meet. A segment reaches
+// over a joint at its end by half of the widest segment crossing there
+
+procedure TPixieRenderTable.DrawCollapsedBorders(Hdc: PtrUInt;
+  X, Y: TPixiePixel; Clip: PPixiePosition);
+var
+  ColsCount, RowsCount, I, J, K, N: Integer;
+  LineX, LineY: array of TPixiePixel;
+  Ranks: TPixieBorderArray;
+  Bdr: TPixieBorder;
+  Borders: TPixieBorders;
+  Box: TPixiePosition;
+  E1, E2: TPixiePixel;
+  Cont: TPixieContainer;
+
+  function SameRank(const A, B: TPixieBorder): Boolean;
+  begin
+    Result := BorderWins(A, B) and BorderWins(B, A);
+  end;
+
+  function VertWidth(Line, Row: Integer): TPixiePixel;
+  begin
+    if (Row < 0) or (Row >= RowsCount) then
+      Result := 0
+    else
+      Result := UsedBorderWidth(FVertBorders[Row * (ColsCount + 1) + Line]);
+  end;
+
+  function HorzWidth(Line, Col: Integer): TPixiePixel;
+  begin
+    if (Col < 0) or (Col >= ColsCount) then
+      Result := 0
+    else
+      Result := UsedBorderWidth(FHorzBorders[Line * ColsCount + Col]);
+  end;
+
+  procedure AddRank(const B: TPixieBorder);
+  var
+    P, Q: Integer;
+  begin
+    if UsedBorderWidth(B) <= 0 then Exit;
+    P := 0;
+    while (P < Length(Ranks)) and not BorderWins(Ranks[P], B) do
+      Inc(P);
+    if (P < Length(Ranks)) and SameRank(Ranks[P], B) then Exit;
+    SetLength(Ranks, Length(Ranks) + 1);
+    for Q := High(Ranks) downto P + 1 do
+      Ranks[Q] := Ranks[Q - 1];
+    Ranks[P] := B;
+  end;
+
+  // Solid borders are snapped to device pixels by the canvas, so segments
+  // meeting at a line end on the same pixel. Styles the canvas strokes are
+  // rounded to whole pixels as other borders are (DoRound), halves up
+  procedure DrawSegment(const B: TPixieBorder; Vertical: Boolean);
+  var
+    R, Bt: TPixiePixel;
+  begin
+    if B.Style in [bsDotted, bsDashed, bsDouble] then
+    begin
+      R := Floor(Box.X + Box.Width + 0.5);
+      Bt := Floor(Box.Y + Box.Height + 0.5);
+      Box.X := Floor(Box.X + 0.5);
+      Box.Y := Floor(Box.Y + 0.5);
+      Box.Width := R - Box.X;
+      Box.Height := Bt - Box.Y;
+    end;
+    Borders.Init;
+    if Vertical then
+      Borders.Left := B
+    else
+      Borders.Top := B;
+    if (Clip = nil) or Box.DoesIntersect(Clip^) then
+      Cont.DrawBorders(Hdc, Borders, Box, False);
+  end;
+
+begin
+  ColsCount := FGrid.ColsCount;
+  RowsCount := FGrid.RowsCount;
+  if (ColsCount = 0) or (RowsCount = 0) then Exit;
+  Assert(SrcEl.GetDocument is TPixieDocument);
+  Cont := TPixieDocument(SrcEl.GetDocument).Container;
+
+  SetLength(LineX, ColsCount + 1);
+  for I := 0 to ColsCount - 1 do
+    LineX[I] := X + FGrid.GetColumn(I).Left;
+  LineX[ColsCount] := X + FGrid.GetColumn(ColsCount - 1).Right;
+  SetLength(LineY, RowsCount + 1);
+  for J := 0 to RowsCount - 1 do
+    LineY[J] := Y + FGrid.TopCaptionsHeight + FGrid.GetRow(J).Top;
+  LineY[RowsCount] := Y + FGrid.TopCaptionsHeight +
+    FGrid.GetRow(RowsCount - 1).Bottom;
+
+  for I := 0 to High(FVertBorders) do
+    AddRank(FVertBorders[I]);
+  for I := 0 to High(FHorzBorders) do
+    AddRank(FHorzBorders[I]);
+
+  for K := 0 to High(Ranks) do
+  begin
+    for J := 0 to RowsCount - 1 do
+      for I := 0 to ColsCount do
+      begin
+        Bdr := FVertBorders[J * (ColsCount + 1) + I];
+        if (UsedBorderWidth(Bdr) <= 0) or not SameRank(Bdr, Ranks[K]) then
+          Continue;
+        E1 := Max(HorzWidth(J, I - 1), HorzWidth(J, I)) / 2;
+        E2 := Max(HorzWidth(J + 1, I - 1), HorzWidth(J + 1, I)) / 2;
+        Box := TPixiePosition.Create(LineX[I] - Bdr.Width / 2,
+          LineY[J] - E1, Bdr.Width, LineY[J + 1] - LineY[J] + E1 + E2);
+        DrawSegment(Bdr, True);
+      end;
+    for J := 0 to RowsCount do
+      for N := 0 to ColsCount - 1 do
+      begin
+        Bdr := FHorzBorders[J * ColsCount + N];
+        if (UsedBorderWidth(Bdr) <= 0) or not SameRank(Bdr, Ranks[K]) then
+          Continue;
+        E1 := Max(VertWidth(N, J - 1), VertWidth(N, J)) / 2;
+        E2 := Max(VertWidth(N + 1, J - 1), VertWidth(N + 1, J)) / 2;
+        Box := TPixiePosition.Create(LineX[N] - E1,
+          LineY[J] - Bdr.Width / 2, LineX[N + 1] - LineX[N] + E1 + E2,
+          Bdr.Width);
+        DrawSegment(Bdr, False);
+      end;
   end;
 end;
 

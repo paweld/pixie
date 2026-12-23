@@ -1542,7 +1542,7 @@ end;
 procedure TPixieHtmlTag.DrawBackground(Hdc: PtrUInt; X, Y: TPixiePixel;
   Clip: PPixiePosition; Ri: Pointer);
 var
-  Pos, BorderBox, OutlineBox, ContentBox, PaintBox: TPixiePosition;
+  Pos, BorderBox, OutlineBox, ContentBox: TPixiePosition;
   RiObj: TPixieRenderItem;
   VOffset, BOffset: TPixiePixel;
   Bg: TPixieBackground;
@@ -1560,14 +1560,6 @@ var
   HasTextContent: Boolean;
   OutlineRadius: TPixieBorderRadiuses;
   OutlineGrow: TPixieMargins;
-
-  // Part of a collapsed border of a cell that is outside the cell's box
-  function OutsideWidth(Painted, Held: TPixiePixel): TPixiePixel;
-  begin
-    Result := Painted - Held;
-    if Result < 0 then
-      Result := 0;
-  end;
 
   procedure DrawDecSegment(SegX1, SegX2: TPixiePixel);
   var
@@ -1716,13 +1708,13 @@ begin
       end;
 
       Bdr := FCss.CssBorders;
-      // row groups paint no borders: in the collapse model their cells
-      // paint them, in the separate model they have none (CSS 2.1, 17.6)
+      // row groups paint no borders: in the collapse model the table
+      // paints them, in the separate model they have none (CSS 2.1, 17.6)
       if (Bdr.IsVisible or (RiObj.FCollapsedBorders <> nil)) and
          not (FCss.Display in [displayTableRowGroup,
            displayTableHeaderGroup, displayTableFooterGroup]) then
       begin
-        PaintBox := BorderBox;
+        BorderBox.DoRound;
         Borders.InitFromCss(Bdr);
         if RiObj.FCollapsedBorders <> nil then
         begin
@@ -1730,26 +1722,11 @@ begin
           Borders.Top := RiObj.FCollapsedBorders^.Top;
           Borders.Right := RiObj.FCollapsedBorders^.Right;
           Borders.Bottom := RiObj.FCollapsedBorders^.Bottom;
-          // a cell's box holds half of a border it paints, the other half
-          // is outside the box
-          if FCss.Display = displayTableCell then
-          begin
-            PaintBox.X := PaintBox.X -
-              OutsideWidth(Borders.Left.Width, RiObj.BorderLeft);
-            PaintBox.Y := PaintBox.Y -
-              OutsideWidth(Borders.Top.Width, RiObj.BorderTop);
-            PaintBox.Width := BorderBox.X + BorderBox.Width - PaintBox.X +
-              OutsideWidth(Borders.Right.Width, RiObj.BorderRight);
-            PaintBox.Height := BorderBox.Y + BorderBox.Height - PaintBox.Y +
-              OutsideWidth(Borders.Bottom.Width, RiObj.BorderBottom);
-          end;
         end;
-        BorderBox.DoRound;
-        PaintBox.DoRound;
         Borders.Radius := Bdr.Radius.CalcPercents(
-          PaintBox.Width, PaintBox.Height);
+          BorderBox.Width, BorderBox.Height);
         if Borders.IsVisible then
-          Doc.Container.DrawBorders(Hdc, Borders, PaintBox, IsRoot);
+          Doc.Container.DrawBorders(Hdc, Borders, BorderBox, IsRoot);
       end;
 
       // Draw outline (outside border box, does not affect layout)
