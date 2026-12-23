@@ -46,8 +46,8 @@ type
     FPositioned: TPixieRenderItemVector; // non-owning
     FScrollView: TPixieScrollView;       // owned, can be nil
     FIntrinsicMinWidth: TPixiePixel;     // CSS min-content width; 0 = unknown
-    FCollapsedBorders: ^TPixieBorders;   // owned; borders painted by a cell
-                                         // of a border-collapse table
+    FCollapsedBorders: ^TPixieBorders;   // owned; borders painted by a table
+                                         // or its cell in collapse model
 
     function CalculateContainingBlockContext(
       const CbContext: TPixieContainingBlockContext): TPixieContainingBlockContext;
