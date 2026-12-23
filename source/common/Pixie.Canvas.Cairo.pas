@@ -1143,7 +1143,8 @@ end;
 
 function TPixieCairoCanvas.PtToPx(Pt: Single): TPixiePixel;
 begin
-  Result := Trunc(Pt * 96.0 / 72.0);
+  // Exact, as CSS defines 1pt = 96/72 px: truncating lost thin lengths
+  Result := Pt * 96.0 / 72.0;
 end;
 
 // ---------------------------------------------------------------------------
