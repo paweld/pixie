@@ -873,7 +873,9 @@ begin
     Exit;
 
   FContainer.GetMediaFeatures(NewMedia);
-  Result := FStyles.WouldMediaChange(FMedia, NewMedia) or
+  // border widths snap to device pixels, so they follow the resolution
+  Result := (NewMedia.Resolution <> FMedia.Resolution) or
+            FStyles.WouldMediaChange(FMedia, NewMedia) or
             FMasterCss.WouldMediaChange(FMedia, NewMedia) or
             FUserCss.WouldMediaChange(FMedia, NewMedia);
 end;

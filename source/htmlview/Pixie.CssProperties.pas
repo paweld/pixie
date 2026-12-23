@@ -928,16 +928,33 @@ procedure TPixieCssProperties.SnapBorderWidth(var Width: TPixieCssLength;
   Doc: TObject);
 var
   Ctx: TComputeContext;
-  Px: TPixiePixel;
+  Px, Dppx, Dev: TPixiePixel;
 begin
   if Width.IsPredefined or (Width.Units = cssUnitsPercentage) then
     Exit;
   Assert(Doc is TPixieHtmlTag);
   InitComputeContext(TPixieHtmlTag(Doc), Ctx);
   Px := CtxToPixels(Width, FFontMetrics, Ctx);
-  // Sub-pixel widths are kept; the canvas draws at least one device pixel
-  if (Px <= 0) or (Px >= 1) then
-    Px := Floor(Px);
+  if Ctx.Media.MediaType = mtPrint then
+  begin
+    // Print devices have small pixels: sub-pixel widths are kept
+    if (Px <= 0) or (Px >= 1) then
+      Px := Floor(Px);
+  end
+  else
+  begin
+    // A width under one device pixel becomes one, a wider one is floored
+    // to whole device pixels
+    Dppx := Ctx.Media.Resolution / 96;
+    if Dppx <= 0 then
+      Dppx := 1;
+    Dev := Px * Dppx;
+    if (Dev > 0) and (Dev < 1) then
+      Dev := 1
+    else
+      Dev := Floor(Dev + 0.0001);
+    Px := Dev / Dppx;
+  end;
   Width.SetValue(Px, cssUnitsPx);
 end;
 

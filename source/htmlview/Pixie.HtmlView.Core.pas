@@ -1150,6 +1150,14 @@ begin
 
   Scale := GetEffectiveScale;
   FCanvas.SetScale(Scale);
+  // border widths snap to device pixels: restyle when their size changes
+  if (FContainer <> nil) and (FContainer.DevicePixelRatio <> Scale) then
+  begin
+    FContainer.DevicePixelRatio := Scale;
+    if (FDocument <> nil) and FDocument.CheckMediaChanged then
+      FDocument.Rebuild;
+    FNeedsLayout := True;
+  end;
   FCanvas.BeginPaint(ACanvasHandle);
   try
     ViewW := OnHostGetViewWidth / Scale;

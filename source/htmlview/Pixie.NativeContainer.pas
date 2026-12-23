@@ -64,6 +64,7 @@ type
     FCaretVisible: Boolean;
     FMediaType: TPixieMediaType;
     FColorScheme: TPixieColorScheme;
+    FDevicePixelRatio: Double;
 
     function ResolveUrl(const Src, ABaseUrl: string): string;
     function CacheKey(const Src, ABaseUrl: string): string;
@@ -129,6 +130,9 @@ type
     property BaseUrl: string read FBaseUrl write FBaseUrl;
     property MediaType: TPixieMediaType read FMediaType write FMediaType;
     property ColorScheme: TPixieColorScheme read FColorScheme write FColorScheme;
+    // device pixels per CSS pixel on screen; border widths snap to them
+    property DevicePixelRatio: Double read FDevicePixelRatio
+      write FDevicePixelRatio;
     property CaretVisible: Boolean read FCaretVisible write FCaretVisible;
 
     // ---- TPixieContainer overrides ----
@@ -851,6 +855,7 @@ begin
   FViewportHeight := 768;
   FMediaType := mtScreen;
   FColorScheme := pcsAuto;
+  FDevicePixelRatio := 1;
 end;
 
 destructor TPixieNativeContainer.Destroy;
@@ -1566,7 +1571,7 @@ begin
   Media.Color := 8;
   Media.ColorIndex := 0;
   Media.Monochrome := 0;
-  Media.Resolution := 96;
+  Media.Resolution := 96 * FDevicePixelRatio;
   // Resolve the application's colour-scheme preference. pcsAuto follows the
   // host OS/toolkit; pcsLight/pcsDark force the reported scheme.
   case FColorScheme of
