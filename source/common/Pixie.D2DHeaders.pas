@@ -835,6 +835,9 @@ type
   TDwriteClusterMetrics = record _pad: array[0..7] of Byte; end;
   TDwriteHitTestMetrics = record _pad: array[0..35] of Byte; end;
 
+const
+  DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES = 11;
+
 // =========================================================================
 // Section 11 -- WIC records
 // =========================================================================
@@ -965,10 +968,64 @@ type
       glyphCount: UINT32; glyphMetrics: Pointer;
       isSideways: BOOL): HResult; stdcall;
   end;
-  IDWriteLocalizedStrings = interface end;
-  IDWriteFontCollectionLoader = interface end;
-  IDWriteFontFileLoader = interface end;
-  IDWriteFontFile = interface end;
+  IDWriteLocalizedStrings = interface(IUnknown)
+  ['{08256209-099a-4b34-b86d-c22b110e7771}']
+    function GetCount: UINT32; stdcall;
+    function FindLocaleName(const localeName: PWCHAR;
+      out index: UINT32; out exists: BOOL): HResult; stdcall;
+    function GetLocaleNameLength(index: UINT32;
+      out length: UINT32): HResult; stdcall;
+    function GetLocaleName(index: UINT32; localeName: PWCHAR;
+      size: UINT32): HResult; stdcall;
+    function GetStringLength(index: UINT32;
+      out length: UINT32): HResult; stdcall;
+    function GetString(index: UINT32; stringBuffer: PWCHAR;
+      size: UINT32): HResult; stdcall;
+  end;
+
+  // Font file and collection loaders — used for fonts installed from memory
+  IDWriteFontFileStream = interface(IUnknown)
+  ['{6d4865fe-0ab8-4d91-8f62-5dd6be34a3e0}']
+    function ReadFileFragment(out fragmentStart: Pointer;
+      fileOffset, fragmentSize: UInt64;
+      out fragmentContext: Pointer): HResult; stdcall;
+    procedure ReleaseFileFragment(fragmentContext: Pointer); stdcall;
+    function GetFileSize(out fileSize: UInt64): HResult; stdcall;
+    function GetLastWriteTime(out lastWriteTime: UInt64): HResult; stdcall;
+  end;
+
+  IDWriteFontFileLoader = interface(IUnknown)
+  ['{727cad4e-d6af-4c9e-8a08-d695b11caa49}']
+    function CreateStreamFromKey(fontFileReferenceKey: Pointer;
+      fontFileReferenceKeySize: UINT32;
+      out fontFileStream: IDWriteFontFileStream): HResult; stdcall;
+  end;
+
+  IDWriteFontFile = interface(IUnknown)
+  ['{739d886a-cef5-47dc-8769-1a8b41bebbb0}']
+    function GetReferenceKey(out fontFileReferenceKey: Pointer;
+      out fontFileReferenceKeySize: UINT32): HResult; stdcall;
+    function GetLoader(
+      out fontFileLoader: IDWriteFontFileLoader): HResult; stdcall;
+    function Analyze(out isSupportedFontType: BOOL;
+      out fontFileType: Integer; fontFaceType: Pointer;
+      out numberOfFaces: UINT32): HResult; stdcall;
+  end;
+
+  IDWriteFontFileEnumerator = interface(IUnknown)
+  ['{72755049-5ff7-435d-8348-4be97cfa6c7c}']
+    function MoveNext(out hasCurrentFile: BOOL): HResult; stdcall;
+    function GetCurrentFontFile(
+      out fontFile: IDWriteFontFile): HResult; stdcall;
+  end;
+
+  IDWriteFontCollectionLoader = interface(IUnknown)
+  ['{cca920e4-52f0-492b-bfa8-29c72ee0a468}']
+    function CreateEnumeratorFromKey(factory: IDWriteFactory;
+      collectionKey: Pointer; collectionKeySize: UINT32;
+      out fontFileEnumerator: IDWriteFontFileEnumerator): HResult; stdcall;
+  end;
+
   IDWriteRenderingParams = interface end;
   IDWriteInlineObject = interface end;
   IDWriteTypography = interface end;

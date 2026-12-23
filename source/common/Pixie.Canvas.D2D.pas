@@ -37,6 +37,41 @@ type
 
   TPixieD2DImageList = TList<PPixieD2DImage>;
 
+  // GDI family name of a memory font and the DirectWrite family and stretch
+  // it maps to (e.g. 'PT Sans Narrow' = 'PT Sans', condensed)
+  TPixieD2DFontAlias = record
+    Name: UnicodeString;
+    Family: UnicodeString;
+    Stretch: TDwriteFontStretch;
+  end;
+
+  PPixieD2DMemFont = ^TPixieD2DMemFont;
+  TPixieD2DMemFont = record
+    Handle: PtrUInt;
+    Data: TBytes;
+  end;
+
+  // Fonts installed from memory (@font-face), served to DirectWrite as a
+  // custom font collection; DirectWrite does not see GDI memory fonts
+  TPixieD2DFontLoader = class(TInterfacedObject, IDWriteFontFileLoader,
+    IDWriteFontCollectionLoader)
+  private
+    FFonts: TList<PPixieD2DMemFont>;
+    function IndexOf(Handle: PtrUInt): Integer;
+  public
+    constructor Create;
+    destructor Destroy; override;
+    procedure Add(Handle: PtrUInt; Data: Pointer; Size: Integer);
+    function Remove(Handle: PtrUInt): Boolean;
+    function Count: Integer;
+    function CreateStreamFromKey(fontFileReferenceKey: Pointer;
+      fontFileReferenceKeySize: UINT32;
+      out fontFileStream: IDWriteFontFileStream): HResult; stdcall;
+    function CreateEnumeratorFromKey(factory: IDWriteFactory;
+      collectionKey: Pointer; collectionKeySize: UINT32;
+      out fontFileEnumerator: IDWriteFontFileEnumerator): HResult; stdcall;
+  end;
+
   TPixieD2DSavedState = record
     Transform: TD2d1Matrix3x2F;
     ClipsPushed: Integer;
@@ -68,6 +103,12 @@ type
     FOffscreenBitmap: IWICBitmap;
     FOffscreenDrawing: Boolean;
     FImages: TPixieD2DImageList;
+    FFontLoader: TPixieD2DFontLoader;
+    FFontFileLoader: IDWriteFontFileLoader;
+    FFontCollectionLoader: IDWriteFontCollectionLoader;
+    FFontCollection: IDWriteFontCollection;
+    FFontCollectionKey: Cardinal;
+    FFontAliases: array of TPixieD2DFontAlias;
 
     procedure RecreateTarget;
     procedure FlushOffscreenDrawing;
@@ -82,6 +123,9 @@ type
     procedure ApplyFillRule(FillRule: TPixieFillRule);
     function CreatePathStrokeStyle(StrokeWidth: Single): ID2D1StrokeStyle;
     procedure FinalizePath;
+    function FindFontCollection(var Family: UnicodeString;
+      out Stretch: TDwriteFontStretch): IDWriteFontCollection;
+    procedure UpdateFontCollection;
     function FindFontMetrics(const Family: UnicodeString;
       Weight: TDwriteFontWeight; Style: TDwriteFontStyle;
       out FM: TDwriteFontMetrics): Boolean;
@@ -396,11 +440,48 @@ begin
     Collection));
 end;
 
+function IndexOfFontAlias(const Aliases: array of TPixieD2DFontAlias;
+  const Name: UnicodeString): Integer;
+var
+  I: Integer;
+begin
+  for I := 0 to High(Aliases) do
+    if SameText(string(Aliases[I].Name), string(Name)) then
+      Exit(I);
+  Result := -1;
+end;
+
+// Collection containing the family: @font-face fonts first, then system fonts.
+// @font-face fonts are matched by GDI family name, which is replaced with
+// their DirectWrite family name.
+function TPixieD2DCanvas.FindFontCollection(var Family: UnicodeString;
+  out Stretch: TDwriteFontStretch): IDWriteFontCollection;
+var
+  I: Integer;
+begin
+  Result := nil;
+  Stretch := DWRITE_FONT_STRETCH_NORMAL;
+  if FDWriteFactory = nil then Exit;
+
+  I := IndexOfFontAlias(FFontAliases, Family);
+  if I >= 0 then
+  begin
+    Family := FFontAliases[I].Family;
+    Stretch := FFontAliases[I].Stretch;
+    Exit(FFontCollection);
+  end;
+
+  if Failed(FDWriteFactory.GetSystemFontCollection(Result, False)) then
+    Result := nil;
+end;
+
 function TPixieD2DCanvas.FindFontMetrics(const Family: UnicodeString;
   Weight: TDwriteFontWeight; Style: TDwriteFontStyle;
   out FM: TDwriteFontMetrics): Boolean;
 var
   FontCollection: IDWriteFontCollection;
+  FamilyName: UnicodeString;
+  Stretch: TDwriteFontStretch;
   FamilyIndex: UINT32;
   Found: BOOL;
   FontFamily: IDWriteFontFamily;
@@ -410,12 +491,14 @@ begin
   FillChar(FM, SizeOf(FM), 0);
   if FDWriteFactory = nil then Exit;
 
-  if Failed(FDWriteFactory.GetSystemFontCollection(FontCollection, False)) then Exit;
-  if Failed(FontCollection.FindFamilyName(PWideChar(Family), FamilyIndex, Found)) then Exit;
+  FamilyName := Family;
+  FontCollection := FindFontCollection(FamilyName, Stretch);
+  if FontCollection = nil then Exit;
+  if Failed(FontCollection.FindFamilyName(PWideChar(FamilyName), FamilyIndex, Found)) then Exit;
   if not Found then Exit;
   if Failed(FontCollection.GetFontFamily(FamilyIndex, FontFamily)) then Exit;
   if Failed(FontFamily.GetFirstMatchingFont(Weight,
-    DWRITE_FONT_STRETCH_NORMAL, Style, Font)) then Exit;
+    Stretch, Style, Font)) then Exit;
 
   Font.GetMetrics(FM);
   Result := FM.designUnitsPerEm > 0;
@@ -501,6 +584,15 @@ begin
   FDCTarget := nil;
   FTarget := nil;
   FWicFactory := nil;
+  FFontCollection := nil;
+  if FFontLoader <> nil then
+  begin
+    FDWriteFactory.UnregisterFontCollectionLoader(FFontCollectionLoader);
+    FDWriteFactory.UnregisterFontFileLoader(FFontFileLoader);
+    FFontCollectionLoader := nil;
+    FFontFileLoader := nil;
+    FFontLoader := nil;
+  end;
   FDWriteFactory := nil;
   FFactory := nil;
   FImages.Free;
@@ -1147,6 +1239,8 @@ var
   DWStyle: TDwriteFontStyle;
   FM: TDwriteFontMetrics;
   Scale: Single;
+  Collection: IDWriteFontCollection;
+  Stretch: TDwriteFontStretch;
 begin
   Result := 0;
   if FDWriteFactory = nil then Exit;
@@ -1171,10 +1265,15 @@ begin
   WFamily := UnicodeString(PixieResolveFontFamily(Descr.Family, CheckFontCb));
   FindFontMetrics(WFamily, DWWeight, DWStyle, FM);
 
+  // System fonts are taken from the default (nil) collection
+  Collection := FindFontCollection(WFamily, Stretch);
+  if Collection <> FFontCollection then
+    Collection := nil;
+
   // Create text format with resolved family
   WLocale := '';
-  if Failed(FDWriteFactory.CreateTextFormat(PWideChar(WFamily), nil,
-    DWWeight, DWStyle, DWRITE_FONT_STRETCH_NORMAL, Descr.Size,
+  if Failed(FDWriteFactory.CreateTextFormat(PWideChar(WFamily), Collection,
+    DWWeight, DWStyle, Stretch, Descr.Size,
     PWideChar(WLocale), Info.TextFormat)) then
   begin
     Dispose(Info);
@@ -1220,26 +1319,277 @@ begin
   Dispose(Info);
 end;
 
+// ---------------------------------------------------------------------------
+// Memory fonts
+// ---------------------------------------------------------------------------
+
+type
+  TPixieD2DFontStream = class(TInterfacedObject, IDWriteFontFileStream)
+  private
+    FData: TBytes;
+  public
+    constructor Create(const AData: TBytes);
+    function ReadFileFragment(out fragmentStart: Pointer;
+      fileOffset, fragmentSize: UInt64;
+      out fragmentContext: Pointer): HResult; stdcall;
+    procedure ReleaseFileFragment(fragmentContext: Pointer); stdcall;
+    function GetFileSize(out fileSize: UInt64): HResult; stdcall;
+    function GetLastWriteTime(out lastWriteTime: UInt64): HResult; stdcall;
+  end;
+
+  TPixieD2DFontEnumerator = class(TInterfacedObject, IDWriteFontFileEnumerator)
+  private
+    FFactory: IDWriteFactory;
+    FLoader: IDWriteFontFileLoader;
+    FKeys: array of PtrUInt;
+    FIndex: Integer;
+  public
+    function MoveNext(out hasCurrentFile: BOOL): HResult; stdcall;
+    function GetCurrentFontFile(
+      out fontFile: IDWriteFontFile): HResult; stdcall;
+  end;
+
+constructor TPixieD2DFontStream.Create(const AData: TBytes);
+begin
+  inherited Create;
+  FData := AData;
+end;
+
+function TPixieD2DFontStream.ReadFileFragment(out fragmentStart: Pointer;
+  fileOffset, fragmentSize: UInt64; out fragmentContext: Pointer): HResult;
+begin
+  fragmentContext := nil;
+  if (fileOffset > UInt64(Length(FData))) or
+     (fragmentSize > UInt64(Length(FData)) - fileOffset) then
+  begin
+    fragmentStart := nil;
+    Exit(E_FAIL);
+  end;
+  fragmentStart := PByte(FData) + NativeUInt(fileOffset);
+  Result := S_OK;
+end;
+
+procedure TPixieD2DFontStream.ReleaseFileFragment(fragmentContext: Pointer);
+begin
+end;
+
+function TPixieD2DFontStream.GetFileSize(out fileSize: UInt64): HResult;
+begin
+  fileSize := Length(FData);
+  Result := S_OK;
+end;
+
+function TPixieD2DFontStream.GetLastWriteTime(
+  out lastWriteTime: UInt64): HResult;
+begin
+  lastWriteTime := 0;
+  Result := S_OK;
+end;
+
+function TPixieD2DFontEnumerator.MoveNext(out hasCurrentFile: BOOL): HResult;
+begin
+  Inc(FIndex);
+  hasCurrentFile := FIndex < Length(FKeys);
+  Result := S_OK;
+end;
+
+function TPixieD2DFontEnumerator.GetCurrentFontFile(
+  out fontFile: IDWriteFontFile): HResult;
+begin
+  if (FIndex < 0) or (FIndex >= Length(FKeys)) then
+  begin
+    fontFile := nil;
+    Exit(E_FAIL);
+  end;
+  Result := FFactory.CreateCustomFontFileReference(@FKeys[FIndex],
+    SizeOf(PtrUInt), FLoader, fontFile);
+end;
+
+constructor TPixieD2DFontLoader.Create;
+begin
+  inherited Create;
+  FFonts := TList<PPixieD2DMemFont>.Create;
+end;
+
+destructor TPixieD2DFontLoader.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to FFonts.Count - 1 do
+    Dispose(FFonts[I]);
+  FFonts.Free;
+  inherited Destroy;
+end;
+
+function TPixieD2DFontLoader.IndexOf(Handle: PtrUInt): Integer;
+var
+  I: Integer;
+begin
+  for I := 0 to FFonts.Count - 1 do
+    if FFonts[I].Handle = Handle then
+      Exit(I);
+  Result := -1;
+end;
+
+procedure TPixieD2DFontLoader.Add(Handle: PtrUInt; Data: Pointer;
+  Size: Integer);
+var
+  F: PPixieD2DMemFont;
+begin
+  New(F);
+  F.Handle := Handle;
+  SetLength(F.Data, Size);
+  if Size > 0 then
+    Move(Data^, F.Data[0], Size);
+  FFonts.Add(F);
+end;
+
+function TPixieD2DFontLoader.Remove(Handle: PtrUInt): Boolean;
+var
+  I: Integer;
+begin
+  I := IndexOf(Handle);
+  Result := I >= 0;
+  if Result then
+  begin
+    Dispose(FFonts[I]);
+    FFonts.Delete(I);
+  end;
+end;
+
+function TPixieD2DFontLoader.Count: Integer;
+begin
+  Result := FFonts.Count;
+end;
+
+function TPixieD2DFontLoader.CreateStreamFromKey(fontFileReferenceKey: Pointer;
+  fontFileReferenceKeySize: UINT32;
+  out fontFileStream: IDWriteFontFileStream): HResult;
+var
+  I: Integer;
+begin
+  fontFileStream := nil;
+  if (fontFileReferenceKey = nil) or
+     (fontFileReferenceKeySize <> SizeOf(PtrUInt)) then
+    Exit(E_INVALIDARG);
+  I := IndexOf(PNativeUInt(fontFileReferenceKey)^);
+  if I < 0 then
+    Exit(E_FAIL);
+  fontFileStream := TPixieD2DFontStream.Create(FFonts[I].Data);
+  Result := S_OK;
+end;
+
+function TPixieD2DFontLoader.CreateEnumeratorFromKey(factory: IDWriteFactory;
+  collectionKey: Pointer; collectionKeySize: UINT32;
+  out fontFileEnumerator: IDWriteFontFileEnumerator): HResult;
+var
+  E: TPixieD2DFontEnumerator;
+  I: Integer;
+begin
+  E := TPixieD2DFontEnumerator.Create;
+  E.FFactory := factory;
+  E.FLoader := Self;
+  SetLength(E.FKeys, FFonts.Count);
+  for I := 0 to FFonts.Count - 1 do
+    E.FKeys[I] := FFonts[I].Handle;
+  E.FIndex := -1;
+  fontFileEnumerator := E;
+  Result := S_OK;
+end;
+
 function TPixieD2DCanvas.InstallFontFromMemory(Data: Pointer; Size: Integer;
   out Handle: PtrUInt): Boolean;
 var
   NumFonts: DWORD;
   H: THandle;
-  Collection: IDWriteFontCollection;
 begin
   NumFonts := 0;
   H := AddFontMemResourceEx(Data, Size, nil, @NumFonts);
   Result := H <> 0;
   Handle := PtrUInt(H);
-  // Force DirectWrite to refresh its font collection cache
   if Result and (FDWriteFactory <> nil) then
-    FDWriteFactory.GetSystemFontCollection(Collection, True);
+  begin
+    if FFontLoader = nil then
+    begin
+      FFontLoader := TPixieD2DFontLoader.Create;
+      FFontFileLoader := FFontLoader;
+      FFontCollectionLoader := FFontLoader;
+      FDWriteFactory.RegisterFontFileLoader(FFontFileLoader);
+      FDWriteFactory.RegisterFontCollectionLoader(FFontCollectionLoader);
+    end;
+    FFontLoader.Add(Handle, Data, Size);
+    UpdateFontCollection;
+  end;
 end;
 
 procedure TPixieD2DCanvas.UninstallFont(Handle: PtrUInt);
 begin
   if Handle <> 0 then
+  begin
     RemoveFontMemResourceEx(THandle(Handle));
+    if (FFontLoader <> nil) and FFontLoader.Remove(Handle) then
+      UpdateFontCollection;
+  end;
+end;
+
+function GetDWriteString(const Strings: IDWriteLocalizedStrings;
+  Index: UINT32): UnicodeString;
+var
+  Len: UINT32;
+begin
+  Result := '';
+  if Failed(Strings.GetStringLength(Index, Len)) or (Len = 0) then Exit;
+  SetLength(Result, Len);
+  if Failed(Strings.GetString(Index, PWideChar(Result), Len + 1)) then
+    Result := '';
+end;
+
+procedure TPixieD2DCanvas.UpdateFontCollection;
+var
+  I, J, K: Integer;
+  Family: IDWriteFontFamily;
+  Font: IDWriteFont;
+  Names: IDWriteLocalizedStrings;
+  FamilyName, Name: UnicodeString;
+  Found: BOOL;
+begin
+  FFontCollection := nil;
+  FFontAliases := nil;
+  if FFontLoader.Count = 0 then Exit;
+  // DirectWrite caches collections by key, so each update gets a new one
+  Inc(FFontCollectionKey);
+  if Failed(FDWriteFactory.CreateCustomFontCollection(FFontCollectionLoader,
+    @FFontCollectionKey, SizeOf(FFontCollectionKey), FFontCollection)) then
+  begin
+    FFontCollection := nil;
+    Exit;
+  end;
+
+  // Pixie resolves @font-face to GDI family names, while DirectWrite may
+  // group a font under another family, so map each GDI name
+  for I := 0 to Integer(FFontCollection.GetFontFamilyCount) - 1 do
+  begin
+    if Failed(FFontCollection.GetFontFamily(I, Family)) or
+       Failed(Family.GetFamilyNames(Names)) then Continue;
+    FamilyName := GetDWriteString(Names, 0);
+    for J := 0 to Integer(Family.GetFontCount) - 1 do
+    begin
+      if Failed(Family.GetFont(J, Font)) or
+         Failed(Font.GetInformationalStrings(
+           DWRITE_INFORMATIONAL_STRING_WIN32_FAMILY_NAMES, Names, Found)) or
+         not Found then Continue;
+      for K := 0 to Integer(Names.GetCount) - 1 do
+      begin
+        Name := GetDWriteString(Names, K);
+        if (Name = '') or (IndexOfFontAlias(FFontAliases, Name) >= 0) then
+          Continue;
+        SetLength(FFontAliases, Length(FFontAliases) + 1);
+        FFontAliases[High(FFontAliases)].Name := Name;
+        FFontAliases[High(FFontAliases)].Family := FamilyName;
+        FFontAliases[High(FFontAliases)].Stretch := Font.GetStretch;
+      end;
+    end;
+  end;
 end;
 
 // Applies small-caps simulation: sets a reduced font size on ranges
