@@ -18,8 +18,6 @@ type
   { TPixieTableRow }
   TPixieTableRow = record
     Height: TPixiePixel;
-    BorderTop: TPixiePixel;
-    BorderBottom: TPixiePixel;
     Top: TPixiePixel;
     Bottom: TPixiePixel;
     MinHeight: TPixiePixel;
@@ -35,8 +33,6 @@ type
     MinWidth: TPixiePixel;
     MaxWidth: TPixiePixel;
     Width: TPixiePixel;
-    BorderLeft: TPixiePixel;
-    BorderRight: TPixiePixel;
     Left: TPixiePixel;
     Right: TPixiePixel;
     CssWidth: TPixieCssLength;
@@ -63,12 +59,8 @@ type
     MaxHeight: TPixiePixel;
     Width: TPixiePixel;
     Height: TPixiePixel;
-    Borders: TPixieMargins;
     CssWidth: TPixieCssLength;
     CssHeight: TPixieCssLength;
-    // border-collapse: half of the resolved left + right, top + bottom borders
-    HalfBorderWidth: TPixiePixel;
-    HalfBorderHeight: TPixiePixel;
     procedure Init;
   end;
   PPixieTableCell = ^TPixieTableCell;
@@ -118,7 +110,6 @@ type
     procedure Clear;
     procedure BeginRow(Row: Pointer; const ACssHeight: TPixieCssLength);
     procedure AddCell(El: Pointer; AColspan, ARowspan: Integer;
-      const ABorders: TPixieMargins;
       const ACssWidth, ACssHeight: TPixieCssLength);
     function IsRowspanned(R, C: Integer): Boolean;
     procedure Finish;
@@ -139,10 +130,8 @@ type
     function CalcTableWidth(BlockWidth: TPixiePixel; IsAuto: Boolean;
       IsFixedLayout: Boolean;
       out MinTableWidth, MaxTableWidth: TPixiePixel): TPixiePixel;
-    procedure CalcHorizontalPositions(const TableBorders: TPixieMargins;
-      Bc: TPixieBorderCollapse; BdrSpaceX: TPixiePixel);
-    procedure CalcVerticalPositions(const TableBorders: TPixieMargins;
-      Bc: TPixieBorderCollapse; BdrSpaceY: TPixiePixel);
+    procedure CalcHorizontalPositions(BdrSpaceX: TPixiePixel);
+    procedure CalcVerticalPositions(BdrSpaceY: TPixiePixel);
     procedure CalcRowsHeight(BlockHeight, BorderSpacingY: TPixiePixel);
 
     function GetCaptions: TPixiePointerList;
@@ -187,8 +176,6 @@ end;
 procedure TPixieTableRow.Init;
 begin
   Height := 0;
-  BorderTop := 0;
-  BorderBottom := 0;
   Top := 0;
   Bottom := 0;
   MinHeight := 0;
@@ -200,8 +187,6 @@ procedure TPixieTableRow.InitWithRow(AHeight: TPixiePixel; ARow: Pointer;
   const ACssHeight: TPixieCssLength);
 begin
   Height := AHeight;
-  BorderTop := 0;
-  BorderBottom := 0;
   Top := 0;
   Bottom := 0;
   MinHeight := 0;
@@ -216,8 +201,6 @@ begin
   MinWidth := 0;
   MaxWidth := 0;
   Width := 0;
-  BorderLeft := 0;
-  BorderRight := 0;
   Left := 0;
   Right := 0;
   CssWidth.SetPredef(0);
@@ -236,8 +219,6 @@ begin
   MinWidth := AMinW;
   MaxWidth := AMaxW;
   Width := 0;
-  BorderLeft := 0;
-  BorderRight := 0;
   Left := 0;
   Right := 0;
   CssWidth.SetPredef(0);
@@ -264,11 +245,8 @@ begin
   MaxHeight := 0;
   Width := 0;
   Height := 0;
-  Borders.Init;
   CssWidth.SetPredef(0);
   CssHeight.SetPredef(0);
-  HalfBorderWidth := 0;
-  HalfBorderHeight := 0;
 end;
 
 { TPixieTableGrid }
@@ -318,7 +296,6 @@ begin
 end;
 
 procedure TPixieTableGrid.AddCell(El: Pointer; AColspan, ARowspan: Integer;
-  const ABorders: TPixieMargins;
   const ACssWidth, ACssHeight: TPixieCssLength);
 var
   Cell, EmptyCell: TPixieTableCell;
@@ -328,7 +305,6 @@ begin
   Cell.El := El;
   Cell.Colspan := AColspan;
   Cell.Rowspan := ARowspan;
-  Cell.Borders := ABorders;
   Cell.CssWidth := ACssWidth;
   Cell.CssHeight := ACssHeight;
 
@@ -374,7 +350,6 @@ var
   EmptyCell: TPixieTableCell;
   ColRec: TPixieTableColumn;
   ColP: PPixieTableColumn;
-  RowP: PPixieTableRow;
   PC: PPixieTableCell;
 begin
   FRowsCount := FCells.Count;
@@ -403,39 +378,12 @@ begin
     FColumns.Add(ColRec);
   end;
 
-  // Scan borders and propagate CssWidth
+  // Propagate CssWidth
   for Col := 0 to FColsCount - 1 do
   begin
     for Row := 0 to FRowsCount - 1 do
     begin
       PC := GetCell(Col, Row);
-      if (PC <> nil) and (PC^.El <> nil) then
-      begin
-        // Minimum left border
-        ColP := FColumns.Ptr(Col);
-        if ColP^.BorderLeft <> 0 then
-          ColP^.BorderLeft := Min(ColP^.BorderLeft, PC^.Borders.Left)
-        else
-          ColP^.BorderLeft := PC^.Borders.Left;
-        // Minimum right border
-        if ColP^.BorderRight <> 0 then
-          ColP^.BorderRight := Min(ColP^.BorderRight, PC^.Borders.Right)
-        else
-          ColP^.BorderRight := PC^.Borders.Right;
-
-        // Minimum top border
-        RowP := FRows.Ptr(Row);
-        if RowP^.BorderTop <> 0 then
-          RowP^.BorderTop := Min(RowP^.BorderTop, PC^.Borders.Top)
-        else
-          RowP^.BorderTop := PC^.Borders.Top;
-        // Minimum bottom border
-        if RowP^.BorderBottom <> 0 then
-          RowP^.BorderBottom := Min(RowP^.BorderBottom, PC^.Borders.Bottom)
-        else
-          RowP^.BorderBottom := PC^.Borders.Bottom;
-      end;
-
       // Propagate CssWidth from single-colspan cells
       if (PC <> nil) and (PC^.El <> nil) and (PC^.Colspan <= 1) then
       begin
@@ -1080,76 +1028,38 @@ begin
   Result := CurWidth;
 end;
 
-procedure TPixieTableGrid.CalcHorizontalPositions(
-  const TableBorders: TPixieMargins; Bc: TPixieBorderCollapse;
-  BdrSpaceX: TPixiePixel);
+// Under border-collapse the spacing is 0: a cell holds half of the borders
+// around it and the table the other half of its outer borders
+procedure TPixieTableGrid.CalcHorizontalPositions(BdrSpaceX: TPixiePixel);
 var
   I: Integer;
   L: TPixiePixel;
   ColP: PPixieTableColumn;
 begin
-  if Bc = bcSeparate then
+  // Round to prevent sub-pixel gaps between adjacent cells
+  L := BdrSpaceX;
+  for I := 0 to FColsCount - 1 do
   begin
-    // Round to prevent sub-pixel gaps between adjacent cells
-    L := BdrSpaceX;
-    for I := 0 to FColsCount - 1 do
-    begin
-      ColP := FColumns.Ptr(I);
-      ColP^.Left := Round(L);
-      ColP^.Right := Round(L + ColP^.Width);
-      L := ColP^.Right + BdrSpaceX;
-    end;
-  end
-  else
-  begin
-    L := 0;
-    if FColsCount > 0 then
-      L := L - Min(TableBorders.Left, FColumns[0].BorderLeft);
-    for I := 0 to FColsCount - 1 do
-    begin
-      if I > 0 then
-        L := L - Min(FColumns[I - 1].BorderRight, FColumns[I].BorderLeft);
-      ColP := FColumns.Ptr(I);
-      ColP^.Left := Round(L);
-      ColP^.Right := Round(L + ColP^.Width);
-      L := ColP^.Right;
-    end;
+    ColP := FColumns.Ptr(I);
+    ColP^.Left := Round(L);
+    ColP^.Right := Round(L + ColP^.Width);
+    L := ColP^.Right + BdrSpaceX;
   end;
 end;
 
-procedure TPixieTableGrid.CalcVerticalPositions(
-  const TableBorders: TPixieMargins; Bc: TPixieBorderCollapse;
-  BdrSpaceY: TPixiePixel);
+procedure TPixieTableGrid.CalcVerticalPositions(BdrSpaceY: TPixiePixel);
 var
   I: Integer;
   T: TPixiePixel;
   RowP: PPixieTableRow;
 begin
-  if Bc = bcSeparate then
+  T := BdrSpaceY;
+  for I := 0 to FRowsCount - 1 do
   begin
-    T := BdrSpaceY;
-    for I := 0 to FRowsCount - 1 do
-    begin
-      RowP := FRows.Ptr(I);
-      RowP^.Top := Round(T);
-      RowP^.Bottom := Round(T + RowP^.Height);
-      T := RowP^.Bottom + BdrSpaceY;
-    end;
-  end
-  else
-  begin
-    T := 0;
-    if FRowsCount > 0 then
-      T := T - Min(TableBorders.Top, FRows[0].BorderTop);
-    for I := 0 to FRowsCount - 1 do
-    begin
-      if I > 0 then
-        T := T - Min(FRows[I - 1].BorderBottom, FRows[I].BorderTop);
-      RowP := FRows.Ptr(I);
-      RowP^.Top := Round(T);
-      RowP^.Bottom := Round(T + RowP^.Height);
-      T := RowP^.Bottom;
-    end;
+    RowP := FRows.Ptr(I);
+    RowP^.Top := Round(T);
+    RowP^.Bottom := Round(T + RowP^.Height);
+    T := RowP^.Bottom + BdrSpaceY;
   end;
 end;
 

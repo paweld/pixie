@@ -115,7 +115,9 @@ end;
 // border-collapse: every border is painted once. A border between two cells
 // is painted by the right or lower cell, with the border that wins the
 // conflict. An edge of the table is painted by the table when its border
-// wins over all cells along the edge, otherwise by the cells
+// wins over all cells along the edge, otherwise by the cells.
+// A cell's box holds half of the borders around it, the table's box half of
+// the widest border along each of its edges (CSS 2.1, 17.6.2)
 procedure ResolveCollapsedBorders(Table: TPixieRenderItem;
   Grid: TPixieTableGrid);
 var
@@ -126,8 +128,10 @@ var
   TableL, TableT, TableR, TableB: Boolean;
   AtL, AtT, AtR, AtB: Boolean;
   WL, WT, WR, WB: TPixiePixel;
+  Half: TPixieMargins;
 begin
   if Grid.RowsCount = 0 then Exit;
+  Half.Init;
   Tb.Init;
   Tb.InitFromCss(Table.Css.CssBorders);
 
@@ -260,8 +264,17 @@ begin
           Own.Bottom.Width := 0;
         end;
       end;
-      PC^.HalfBorderWidth := (WL + WR) / 2;
-      PC^.HalfBorderHeight := (WT + WB) / 2;
+      if Cell.FHalfBorders = nil then
+        New(Cell.FHalfBorders);
+      Cell.FHalfBorders^.Left := WL / 2;
+      Cell.FHalfBorders^.Top := WT / 2;
+      Cell.FHalfBorders^.Right := WR / 2;
+      Cell.FHalfBorders^.Bottom := WB / 2;
+      Cell.FBorders := Cell.FHalfBorders^;
+      if AtL then Half.Left := Max(Half.Left, WL / 2);
+      if AtT then Half.Top := Max(Half.Top, WT / 2);
+      if AtR then Half.Right := Max(Half.Right, WR / 2);
+      if AtB then Half.Bottom := Max(Half.Bottom, WB / 2);
 
       if Cell.FCollapsedBorders = nil then
         New(Cell.FCollapsedBorders);
@@ -275,46 +288,30 @@ begin
   if Table.FCollapsedBorders = nil then
     New(Table.FCollapsedBorders);
   Table.FCollapsedBorders^ := Tb;
-end;
-
-// A border-box size of a cell lacks part of its box under border-collapse:
-// the box holds the whole borders of the cell, the size only half of the
-// resolved borders (CSS 2.1, 17.6.2)
-function BorderBoxOffsetX(Cell: PPixieTableCell; Collapse: Boolean): TPixiePixel;
-begin
-  Result := 0;
-  if Collapse then
-    Result := TPixieRenderItem(Cell^.El).BorderLeft +
-      TPixieRenderItem(Cell^.El).BorderRight - Cell^.HalfBorderWidth;
-end;
-
-function BorderBoxOffsetY(Cell: PPixieTableCell; Collapse: Boolean): TPixiePixel;
-begin
-  Result := 0;
-  if Collapse then
-    Result := TPixieRenderItem(Cell^.El).BorderTop +
-      TPixieRenderItem(Cell^.El).BorderBottom - Cell^.HalfBorderHeight;
+  if Table.FHalfBorders = nil then
+    New(Table.FHalfBorders);
+  Table.FHalfBorders^ := Half;
+  Table.FBorders := Half;
 end;
 
 // Width added to a CSS width of a cell to get its box width
-function CellWidthOffset(Cell: PPixieTableCell; Collapse: Boolean): TPixiePixel;
+function CellWidthOffset(Cell: PPixieTableCell): TPixiePixel;
 begin
   if TPixieRenderItem(Cell^.El).Css.BoxSizing <> bxBorderBox then
     Result := TPixieRenderItem(Cell^.El).ContentOffsetWidth
   else
-    Result := BorderBoxOffsetX(Cell, Collapse);
+    Result := 0;
 end;
 
 // min-width/max-width of a cell (lengths only) limit its min and max widths;
 // max-width first, so min-width wins a conflict (CSS 2.1, 10.4)
-procedure ApplyCellMinMaxWidth(Cell: PPixieTableCell; CbWidth: TPixiePixel;
-  Collapse: Boolean);
+procedure ApplyCellMinMaxWidth(Cell: PPixieTableCell; CbWidth: TPixiePixel);
 var
   El: TPixieRenderItem;
   Offset, W: TPixiePixel;
 begin
   El := TPixieRenderItem(Cell^.El);
-  Offset := CellWidthOffset(Cell, Collapse);
+  Offset := CellWidthOffset(Cell);
   if (not El.Css.CssMaxWidth.IsPredefined) and
      (El.Css.CssMaxWidth.Units <> cssUnitsPercentage) then
   begin
@@ -333,27 +330,19 @@ end;
 
 // Padding and borders added to a column width in fixed layout: a spanning
 // cell's are divided over its columns, none for its percentage width
-function FixedWidthOffset(Grid: TPixieTableGrid; Col: Integer;
-  Collapse: Boolean): TPixiePixel;
+function FixedWidthOffset(Grid: TPixieTableGrid; Col: Integer): TPixiePixel;
 var
-  ColP: PPixieTableColumn;
   Cell: PPixieTableCell;
 begin
   Result := 0;
-  ColP := Grid.GetColumnPtr(Col);
-  Cell := ColP^.FixedCell;
+  Cell := Grid.GetColumn(Col).FixedCell;
+  // a <col> width is the border-box width of the column's cells
   if Cell = nil then
-  begin
-    // a <col> width is the border-box width of the column's cells
-    Cell := Grid.GetCell(Col, 0);
-    if (not ColP^.FixedCssWidth.IsPredefined) and (Cell <> nil) and
-       (Cell^.El <> nil) and (Cell^.Colspan <= 1) then
-      Result := BorderBoxOffsetX(Cell, Collapse);
-  end
-  else if Cell^.Colspan <= 1 then
-    Result := CellWidthOffset(Cell, Collapse)
+    Exit;
+  if Cell^.Colspan <= 1 then
+    Result := CellWidthOffset(Cell)
   else if Cell^.CssWidth.Units <> cssUnitsPercentage then
-    Result := CellWidthOffset(Cell, Collapse) / Cell^.Colspan;
+    Result := CellWidthOffset(Cell) / Cell^.Colspan;
 end;
 
 // Width of a <col> or <colgroup>: its CSS width, else its width attribute
@@ -494,7 +483,6 @@ var
   var
     C, NC: TPixieRenderItem;
     Cs, Rs: Integer;
-    B: TPixieMargins;
   begin
     C := Row.FChildren[CellIdx];
     NC := C.Init;
@@ -508,8 +496,7 @@ var
     end;
     Cs := StrToIntDef(C.SrcEl.GetAttr('colspan', '1'), 1);
     Rs := StrToIntDef(C.SrcEl.GetAttr('rowspan', '1'), 1);
-    B := C.GetBorders;
-    FGrid.AddCell(C, Cs, Rs, B, C.SrcEl.Css.CssWidth, C.SrcEl.Css.CssHeight);
+    FGrid.AddCell(C, Cs, Rs, C.SrcEl.Css.CssWidth, C.SrcEl.Css.CssHeight);
   end;
 
   procedure ProcessRow(Row: TPixieRenderItem);
@@ -611,7 +598,7 @@ var
   SpanCol, SpanRow: Integer;
   MinTotalWidth, MaxTotalWidth, Gap: TPixiePixel;
   TableWidth, MinTableWidth, MaxTableWidth: TPixiePixel;
-  RowSpanFound, FixedLayout, Collapse: Boolean;
+  RowSpanFound, FixedLayout: Boolean;
   H: TPixiePixel;
   TableHeightSpacing: TPixiePixel;
   BlockHeight, MinHeight, MinimumTableHeight: TPixiePixel;
@@ -632,28 +619,13 @@ begin
   // a table with an auto width uses the auto layout
   FixedLayout := (SrcEl.Css.TableLayout = tlFixed) and
     (SelfSize.Width.ValueType <> cbcAuto);
-  Collapse := SrcEl.Css.BorderCollapse <> bcSeparate;
   // shares of percentages of spanning cells are calculated again below
   FGrid.ClearSpanPercents;
 
   // Calculate table horizontal spacing
   TableWidthSpacing := 0;
   if SrcEl.Css.BorderCollapse = bcSeparate then
-    TableWidthSpacing := FBorderSpacingX * (FGrid.ColsCount + 1)
-  else
-  begin
-    if FGrid.ColsCount > 0 then
-    begin
-      TableWidthSpacing := TableWidthSpacing -
-        Min(BorderLeft, FGrid.GetColumn(0).BorderLeft);
-      TableWidthSpacing := TableWidthSpacing -
-        Min(BorderRight, FGrid.GetColumn(FGrid.ColsCount - 1).BorderRight);
-    end;
-    for Col := 1 to FGrid.ColsCount - 1 do
-      TableWidthSpacing := TableWidthSpacing -
-        Min(FGrid.GetColumn(Col).BorderLeft,
-            FGrid.GetColumn(Col - 1).BorderRight);
-  end;
+    TableWidthSpacing := FBorderSpacingX * (FGrid.ColsCount + 1);
 
   // Calculate min/max cell widths
   if (FGrid.ColsCount = 1) and (SelfSize.Width.ValueType <> cbcAuto) then
@@ -709,12 +681,11 @@ begin
               SelfSize.NewWidth(CellWidth), FmtCtx);
             // CSS width is the content width (CSS 2.1, 17.5.2)
             if not CellCssWidth.IsPredefined then
-              CellWidth := CellWidth + CellWidthOffset(Cell, Collapse)
+              CellWidth := CellWidth + CellWidthOffset(Cell)
             else
               CellWidth := 0;
             if not ColCssWidth.IsPredefined then
-              CellWidth := Max(CellWidth,
-                ColCssWidth.Val + BorderBoxOffsetX(Cell, Collapse));
+              CellWidth := Max(CellWidth, ColCssWidth.Val);
             Cell^.MinWidth := Max(CellWidth, H);
             Cell^.MaxWidth := Cell^.MinWidth;
             TPixieRenderItem(Cell^.El).FPos.Width :=
@@ -732,15 +703,14 @@ begin
               SelfSize.NewWidth(SelfSize.RenderWidth.Value - TableWidthSpacing,
                 SizeModeContent), FmtCtx);
           end;
-          ApplyCellMinMaxWidth(Cell, SelfSize.Width.Value, Collapse);
+          ApplyCellMinMaxWidth(Cell, SelfSize.Width.Value);
           // min-width of a <col> is a border-box min width of its cells
           ColMinWidth := FGrid.GetColumn(Col).ColCssMinWidth;
           if (Cell^.Colspan <= 1) and (not ColMinWidth.IsPredefined) and
              (ColMinWidth.Units <> cssUnitsPercentage) then
           begin
-            CellWidth := ColMinWidth.Val + BorderBoxOffsetX(Cell, Collapse);
-            Cell^.MinWidth := Max(Cell^.MinWidth, CellWidth);
-            Cell^.MaxWidth := Max(Cell^.MaxWidth, CellWidth);
+            Cell^.MinWidth := Max(Cell^.MinWidth, ColMinWidth.Val);
+            Cell^.MaxWidth := Max(Cell^.MaxWidth, ColMinWidth.Val);
           end;
         end;
       end;
@@ -767,7 +737,7 @@ begin
       end;
     end;
     if FixedLayout then
-      ColRec.CssWidthOffset := FixedWidthOffset(FGrid, Col, Collapse);
+      ColRec.CssWidthOffset := FixedWidthOffset(FGrid, Col);
     FGrid.SetColumn(Col, ColRec);
   end;
 
@@ -790,11 +760,7 @@ begin
           if I < FGrid.ColsCount then
           begin
             // spacing between the spanned columns is in the cell width
-            if SrcEl.Css.BorderCollapse = bcSeparate then
-              Gap := FBorderSpacingX
-            else
-              Gap := -Min(FGrid.GetColumn(I).BorderLeft,
-                FGrid.GetColumn(I - 1).BorderRight);
+            Gap := FBorderSpacingX;
             MaxTotalWidth := MaxTotalWidth + FGrid.GetColumn(I).MaxWidth + Gap;
             MinTotalWidth := MinTotalWidth + FGrid.GetColumn(I).MinWidth + Gap;
           end;
@@ -827,8 +793,7 @@ begin
   MinTableWidth := MinTableWidth + TableWidthSpacing;
   MaxTableWidth := MaxTableWidth + TableWidthSpacing;
   TableWidth := TableWidth + TableWidthSpacing;
-  FGrid.CalcHorizontalPositions(FBorders, SrcEl.Css.BorderCollapse,
-    FBorderSpacingX);
+  FGrid.CalcHorizontalPositions(FBorderSpacingX);
 
   RowSpanFound := False;
 
@@ -867,9 +832,7 @@ begin
           if (TPixieDocument(SrcEl.GetDocument).Mode <> dmQuirks) and
              (TPixieRenderItem(Cell^.El).Css.BoxSizing <> bxBorderBox) then
             CellMinH := CellMinH +
-              TPixieRenderItem(Cell^.El).ContentOffsetHeight
-          else if TPixieRenderItem(Cell^.El).Css.BoxSizing = bxBorderBox then
-            CellMinH := CellMinH + BorderBoxOffsetY(Cell, Collapse);
+              TPixieRenderItem(Cell^.El).ContentOffsetHeight;
         end;
 
         if Cell^.Rowspan <= 1 then
@@ -919,20 +882,7 @@ begin
   // Vertical spacing
   TableHeightSpacing := 0;
   if SrcEl.Css.BorderCollapse = bcSeparate then
-    TableHeightSpacing := FBorderSpacingY * (FGrid.RowsCount + 1)
-  else
-  begin
-    if FGrid.RowsCount > 0 then
-    begin
-      TableHeightSpacing := TableHeightSpacing -
-        Min(BorderTop, FGrid.GetRow(0).BorderTop);
-      TableHeightSpacing := TableHeightSpacing -
-        Min(BorderBottom, FGrid.GetRow(FGrid.RowsCount - 1).BorderBottom);
-    end;
-    for Row := 1 to FGrid.RowsCount - 1 do
-      TableHeightSpacing := TableHeightSpacing -
-        Min(FGrid.GetRow(Row).BorderTop, FGrid.GetRow(Row - 1).BorderBottom);
-  end;
+    TableHeightSpacing := FBorderSpacingY * (FGrid.RowsCount + 1);
 
   // Calculate block height
   BlockHeight := 0;
@@ -950,7 +900,7 @@ begin
   MinimumTableHeight := Max(BlockHeight, MinHeight);
 
   FGrid.CalcRowsHeight(MinimumTableHeight - TableHeightSpacing, FBorderSpacingY);
-  FGrid.CalcVerticalPositions(FBorders, SrcEl.Css.BorderCollapse, FBorderSpacingY);
+  FGrid.CalcVerticalPositions(FBorderSpacingY);
 
   TableHeight := 0;
 
@@ -977,13 +927,7 @@ begin
     end;
   end;
 
-  if SrcEl.Css.BorderCollapse = bcCollapse then
-  begin
-    if FGrid.RowsCount > 0 then
-      TableHeight := TableHeight -
-        Min(BorderBottom, FGrid.GetRow(FGrid.RowsCount - 1).BorderBottom);
-  end
-  else
+  if SrcEl.Css.BorderCollapse = bcSeparate then
     TableHeight := TableHeight + FBorderSpacingY;
 
   // Render captions

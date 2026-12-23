@@ -48,6 +48,8 @@ type
     FIntrinsicMinWidth: TPixiePixel;     // CSS min-content width; 0 = unknown
     FCollapsedBorders: ^TPixieBorders;   // owned; borders painted by a table
                                          // or its cell in collapse model
+    FHalfBorders: ^TPixieMargins;        // owned; its box borders in collapse
+                                         // model, half of the resolved ones
 
     function CalculateContainingBlockContext(
       const CbContext: TPixieContainingBlockContext): TPixieContainingBlockContext;
@@ -302,6 +304,8 @@ destructor TPixieRenderItem.Destroy;
 begin
   if FCollapsedBorders <> nil then
     Dispose(FCollapsedBorders);
+  if FHalfBorders <> nil then
+    Dispose(FHalfBorders);
   FScrollView.Free;
   FPositioned.Free;
   FChildren.Free;
@@ -801,6 +805,11 @@ begin
 
   FBorders.Left   := FElement.Css.CssBorders.Left.Width.CalcPercent(ParentWidth);
   FBorders.Right  := FElement.Css.CssBorders.Right.Width.CalcPercent(ParentWidth);
+  if FHalfBorders <> nil then
+  begin
+    FBorders.Left  := FHalfBorders^.Left;
+    FBorders.Right := FHalfBorders^.Right;
+  end;
 
   FMargins.Left   := FElement.Css.CssMargins.Left.CalcPercent(ParentWidth);
   FMargins.Right  := FElement.Css.CssMargins.Right.CalcPercent(ParentWidth);
