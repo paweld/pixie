@@ -61,6 +61,9 @@ type
     Borders: TPixieMargins;
     CssWidth: TPixieCssLength;
     CssHeight: TPixieCssLength;
+    // border-collapse: half of the resolved left + right, top + bottom borders
+    HalfBorderWidth: TPixiePixel;
+    HalfBorderHeight: TPixiePixel;
     procedure Init;
   end;
   PPixieTableCell = ^TPixieTableCell;
@@ -247,6 +250,8 @@ begin
   Borders.Init;
   CssWidth.SetPredef(0);
   CssHeight.SetPredef(0);
+  HalfBorderWidth := 0;
+  HalfBorderHeight := 0;
 end;
 
 { TPixieTableGrid }
