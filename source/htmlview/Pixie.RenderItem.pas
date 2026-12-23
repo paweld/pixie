@@ -15,7 +15,7 @@ uses
   SysUtils, Generics.Collections, Math,
   Pixie.Types, Pixie.CssLength, Pixie.CssProperties, Pixie.WebColor,
   Pixie.Element, Pixie.FormattingContext, Pixie.ScrollView,
-  Pixie.Container, Pixie.Matrix;
+  Pixie.Container, Pixie.Matrix, Pixie.Borders;
 
 type
   TPixieRenderItem = class;
@@ -46,6 +46,8 @@ type
     FPositioned: TPixieRenderItemVector; // non-owning
     FScrollView: TPixieScrollView;       // owned, can be nil
     FIntrinsicMinWidth: TPixiePixel;     // CSS min-content width; 0 = unknown
+    FCollapsedBorders: ^TPixieBorders;   // owned; borders painted by a cell
+                                         // of a border-collapse table
 
     function CalculateContainingBlockContext(
       const CbContext: TPixieContainingBlockContext): TPixieContainingBlockContext;
@@ -234,7 +236,7 @@ type
 implementation
 
 uses
-  Pixie.Document, Pixie.Borders, Pixie.Background;
+  Pixie.Document, Pixie.Background;
 
 const
   // Half-extent used to leave one axis effectively unbounded when only the
@@ -298,6 +300,8 @@ end;
 
 destructor TPixieRenderItem.Destroy;
 begin
+  if FCollapsedBorders <> nil then
+    Dispose(FCollapsedBorders);
   FScrollView.Free;
   FPositioned.Free;
   FChildren.Free;

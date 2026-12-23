@@ -1708,13 +1708,21 @@ begin
       end;
 
       Bdr := FCss.CssBorders;
-      if Bdr.IsVisible then
+      if Bdr.IsVisible or (RiObj.FCollapsedBorders <> nil) then
       begin
         BorderBox.DoRound;
         Borders.InitFromCss(Bdr);
+        if RiObj.FCollapsedBorders <> nil then
+        begin
+          Borders.Left := RiObj.FCollapsedBorders^.Left;
+          Borders.Top := RiObj.FCollapsedBorders^.Top;
+          Borders.Right := RiObj.FCollapsedBorders^.Right;
+          Borders.Bottom := RiObj.FCollapsedBorders^.Bottom;
+        end;
         Borders.Radius := Bdr.Radius.CalcPercents(
           BorderBox.Width, BorderBox.Height);
-        Doc.Container.DrawBorders(Hdc, Borders, BorderBox, IsRoot);
+        if Borders.IsVisible then
+          Doc.Container.DrawBorders(Hdc, Borders, BorderBox, IsRoot);
       end;
 
       // Draw outline (outside border box, does not affect layout)
