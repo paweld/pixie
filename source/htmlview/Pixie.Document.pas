@@ -1313,10 +1313,12 @@ begin
     while CurIdx < ElPtr.FChildren.Count do
     begin
       Child := ElPtr.FChildren[CurIdx];
+      // columns are proper table children too (CSS 2.1, 17.2.1)
       if (Child.SrcEl.Css.Display <> Disp) and
          not ((Disp = displayTableRowGroup) and
               (Child.SrcEl.Css.Display in
-                [displayTableHeaderGroup, displayTableFooterGroup])) then
+                [displayTableHeaderGroup, displayTableFooterGroup,
+                 displayTableColumnGroup, displayTableColumn])) then
       begin
         if (not Child.SrcEl.IsTableSkip) or
            (Child.SrcEl.IsTableSkip and (Tmp.Count > 0)) then
