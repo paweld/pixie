@@ -43,6 +43,8 @@ type
     CssWidthOffset: TPixiePixel; // padding + borders added to a CSS width
     FixedCssWidth: TPixieCssLength; // width in fixed table layout
     FixedCell: Pointer; // first-row cell that sets FixedCssWidth
+    ColCssWidth: TPixieCssLength; // width of a <col>, border-box
+    CssWidthOfCol: Boolean; // CssWidth is ColCssWidth
     procedure Init;
     procedure InitWithWidths(AMinW, AMaxW: TPixiePixel);
   end;
@@ -217,6 +219,8 @@ begin
   CssWidthOffset := 0;
   FixedCssWidth.SetPredef(0);
   FixedCell := nil;
+  ColCssWidth.SetPredef(0);
+  CssWidthOfCol := False;
 end;
 
 procedure TPixieTableColumn.InitWithWidths(AMinW, AMaxW: TPixiePixel);
@@ -232,6 +236,8 @@ begin
   CssWidthOffset := 0;
   FixedCssWidth.SetPredef(0);
   FixedCell := nil;
+  ColCssWidth.SetPredef(0);
+  CssWidthOfCol := False;
 end;
 
 { TPixieTableCell }

@@ -333,29 +333,91 @@ end;
 
 // Padding and borders added to a column width in fixed layout: a spanning
 // cell's are divided over its columns, none for its percentage width
-function FixedWidthOffset(const ColRec: TPixieTableColumn;
+function FixedWidthOffset(Grid: TPixieTableGrid; Col: Integer;
   Collapse: Boolean): TPixiePixel;
 var
+  ColP: PPixieTableColumn;
   Cell: PPixieTableCell;
 begin
   Result := 0;
-  Cell := ColRec.FixedCell;
+  ColP := Grid.GetColumnPtr(Col);
+  Cell := ColP^.FixedCell;
   if Cell = nil then
-    Exit;
-  if Cell^.Colspan <= 1 then
+  begin
+    // a <col> width is the border-box width of the column's cells
+    Cell := Grid.GetCell(Col, 0);
+    if (not ColP^.FixedCssWidth.IsPredefined) and (Cell <> nil) and
+       (Cell^.El <> nil) and (Cell^.Colspan <= 1) then
+      Result := BorderBoxOffsetX(Cell, Collapse);
+  end
+  else if Cell^.Colspan <= 1 then
     Result := CellWidthOffset(Cell, Collapse)
   else if Cell^.CssWidth.Units <> cssUnitsPercentage then
     Result := CellWidthOffset(Cell, Collapse) / Cell^.Colspan;
 end;
 
-procedure ApplyColWidths(TableEl: TPixieElement; Grid: TPixieTableGrid);
+// Width of a <col> or <colgroup>: its CSS width, else its width attribute
+function ColElWidth(El: TPixieElement): TPixieCssLength;
 var
-  I, J, ColIdx, Span, K, Code: Integer;
-  Child, ColEl: TPixieElement;
+  Code: Integer;
   WidthStr, Trimmed: string;
   X: Single;
   IsPct: Boolean;
-  Len: TPixieCssLength;
+begin
+  Result := El.Css.CssWidth;
+  if not Result.IsPredefined then
+    Exit;
+  WidthStr := El.GetAttr('width');
+  if WidthStr = '' then
+    Exit;
+  Trimmed := PixieTrim(WidthStr);
+  IsPct := False;
+  if (Trimmed <> '') and (Trimmed[Length(Trimmed)] = '%') then
+  begin
+    IsPct := True;
+    Trimmed := Copy(Trimmed, 1, Length(Trimmed) - 1);
+  end;
+  Trimmed := PixieExtractFloat(Trimmed);
+  System.Val(Trimmed, X, Code);
+  if Code = 0 then
+  begin
+    if IsPct then
+      Result := TPixieCssLength.Create(X, cssUnitsPercentage)
+    else
+      Result := TPixieCssLength.Create(X, cssUnitsPx);
+  end;
+end;
+
+procedure ApplyColWidths(TableEl: TPixieElement; Grid: TPixieTableGrid);
+var
+  I, J, ColIdx, Span: Integer;
+  Child, ColEl: TPixieElement;
+  GroupLen: TPixieCssLength;
+  HasCols: Boolean;
+
+  procedure SetWidth(const Len: TPixieCssLength);
+  var
+    K: Integer;
+    ColP: PPixieTableColumn;
+  begin
+    if Len.IsPredefined then
+      Exit;
+    for K := ColIdx to ColIdx + Span - 1 do
+      if K < Grid.ColsCount then
+      begin
+        ColP := Grid.GetColumnPtr(K);
+        ColP^.ColCssWidth := Len;
+        if ColP^.CssWidth.IsPredefined then
+        begin
+          ColP^.CssWidth := Len;
+          ColP^.CssWidthOfCol := True;
+        end;
+        // a column width wins over cells in fixed layout
+        ColP^.FixedCssWidth := Len;
+        ColP^.FixedCell := nil;
+      end;
+  end;
+
 begin
   ColIdx := 0;
   for I := 0 to TableEl.Children.Count - 1 do
@@ -364,46 +426,35 @@ begin
     if Child.GetTag <> Ord(psid_colgroup) then
       Continue;
 
+    // a <colgroup> width applies to each of its columns
+    GroupLen := ColElWidth(Child);
+    HasCols := False;
     for J := 0 to Child.Children.Count - 1 do
     begin
       ColEl := Child.Children[J];
       if ColEl.GetTag <> Ord(psid_col) then
         Continue;
+      HasCols := True;
 
       Span := StrToIntDef(ColEl.GetAttr('span', '1'), 1);
       if Span < 1 then
         Span := 1;
 
-      WidthStr := ColEl.GetAttr('width');
-      if WidthStr <> '' then
-      begin
-        Trimmed := PixieTrim(WidthStr);
-        IsPct := False;
-        if (Trimmed <> '') and (Trimmed[Length(Trimmed)] = '%') then
-        begin
-          IsPct := True;
-          Trimmed := Copy(Trimmed, 1, Length(Trimmed) - 1);
-        end;
-        Trimmed := PixieExtractFloat(Trimmed);
-        System.Val(Trimmed, X, Code);
-        if Code = 0 then
-        begin
-          if IsPct then
-            Len := TPixieCssLength.Create(X, cssUnitsPercentage)
-          else
-            Len := TPixieCssLength.Create(X, cssUnitsPx);
-          for K := 0 to Span - 1 do
-            if ColIdx + K < Grid.ColsCount then
-            begin
-              if Grid.GetColumnPtr(ColIdx + K)^.CssWidth.IsPredefined then
-                Grid.GetColumnPtr(ColIdx + K)^.CssWidth := Len;
-              // a column width wins over cells in fixed layout
-              Grid.GetColumnPtr(ColIdx + K)^.FixedCssWidth := Len;
-              Grid.GetColumnPtr(ColIdx + K)^.FixedCell := nil;
-            end;
-        end;
-      end;
+      if not ColElWidth(ColEl).IsPredefined then
+        SetWidth(ColElWidth(ColEl))
+      else
+        SetWidth(GroupLen);
 
+      ColIdx := ColIdx + Span;
+    end;
+
+    // a <colgroup> without <col> children spans its own columns
+    if not HasCols then
+    begin
+      Span := StrToIntDef(Child.GetAttr('span', '1'), 1);
+      if Span < 1 then
+        Span := 1;
+      SetWidth(GroupLen);
       ColIdx := ColIdx + Span;
     end;
   end;
@@ -554,7 +605,7 @@ var
   Col, Row: Integer;
   Cell: PPixieTableCell;
   CellWidth: TPixiePixel;
-  CellCssWidth: TPixieCssLength;
+  CellCssWidth, ColCssWidth: TPixieCssLength;
   SpanCol, SpanRow: Integer;
   MinTotalWidth, MaxTotalWidth, Gap: TPixiePixel;
   TableWidth, MinTableWidth, MaxTableWidth: TPixiePixel;
@@ -627,19 +678,39 @@ begin
         Cell := FGrid.GetCell(Col, Row);
         if (Cell <> nil) and (Cell^.El <> nil) then
         begin
-          // a spanning cell has its own width, not the column's
+          // a spanning cell has its own width, not the column's; the
+          // width of a <col> is a border-box width of the column's cells
+          ColCssWidth.SetPredef(0);
           if Cell^.Colspan > 1 then
             CellCssWidth := Cell^.CssWidth
           else
-            CellCssWidth := FGrid.GetColumn(Col).CssWidth;
-          if (not CellCssWidth.IsPredefined) and
-             (CellCssWidth.Units <> cssUnitsPercentage) then
           begin
-            CellWidth := CellCssWidth.CalcPercent(SelfSize.Width.Value);
+            CellCssWidth := FGrid.GetColumn(Col).CssWidth;
+            ColCssWidth := FGrid.GetColumn(Col).ColCssWidth;
+            if ColCssWidth.Units = cssUnitsPercentage then
+              ColCssWidth.SetPredef(0);
+            if FGrid.GetColumn(Col).CssWidthOfCol then
+              CellCssWidth.SetPredef(0);
+          end;
+          if CellCssWidth.Units = cssUnitsPercentage then
+            CellCssWidth.SetPredef(0);
+          if (not CellCssWidth.IsPredefined) or
+             (not ColCssWidth.IsPredefined) then
+          begin
+            if not CellCssWidth.IsPredefined then
+              CellWidth := CellCssWidth.CalcPercent(SelfSize.Width.Value)
+            else
+              CellWidth := ColCssWidth.Val;
             H := TPixieRenderItem(Cell^.El).Render(0, 0,
               SelfSize.NewWidth(CellWidth), FmtCtx);
             // CSS width is the content width (CSS 2.1, 17.5.2)
-            CellWidth := CellWidth + CellWidthOffset(Cell, Collapse);
+            if not CellCssWidth.IsPredefined then
+              CellWidth := CellWidth + CellWidthOffset(Cell, Collapse)
+            else
+              CellWidth := 0;
+            if not ColCssWidth.IsPredefined then
+              CellWidth := Max(CellWidth,
+                ColCssWidth.Val + BorderBoxOffsetX(Cell, Collapse));
             Cell^.MinWidth := Max(CellWidth, H);
             Cell^.MaxWidth := Cell^.MinWidth;
             TPixieRenderItem(Cell^.El).FPos.Width :=
@@ -683,7 +754,7 @@ begin
       end;
     end;
     if FixedLayout then
-      ColRec.CssWidthOffset := FixedWidthOffset(ColRec, Collapse);
+      ColRec.CssWidthOffset := FixedWidthOffset(FGrid, Col, Collapse);
     FGrid.SetColumn(Col, ColRec);
   end;
 
