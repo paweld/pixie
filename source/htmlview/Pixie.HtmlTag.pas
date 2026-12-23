@@ -1716,7 +1716,11 @@ begin
       end;
 
       Bdr := FCss.CssBorders;
-      if Bdr.IsVisible or (RiObj.FCollapsedBorders <> nil) then
+      // row groups paint no borders: in the collapse model their cells
+      // paint them, in the separate model they have none (CSS 2.1, 17.6)
+      if (Bdr.IsVisible or (RiObj.FCollapsedBorders <> nil)) and
+         not (FCss.Display in [displayTableRowGroup,
+           displayTableHeaderGroup, displayTableFooterGroup]) then
       begin
         PaintBox := BorderBox;
         Borders.InitFromCss(Bdr);
@@ -1855,7 +1859,8 @@ begin
             end;
           end;
 
-          if CssBdr.IsVisible then
+          // nor do rows (see above)
+          if CssBdr.IsVisible and (FCss.Display <> displayTableRow) then
           begin
             Borders.InitFromCss(CssBdr);
             Borders.Radius := CssBdr.Radius.CalcPercents(

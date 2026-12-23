@@ -182,18 +182,74 @@ begin
   end;
 end;
 
-// Borders of the cell that starts in the slot with the borders of its
-// columns on its edges; the cell wins ties (CSS 2.1, 17.6.2.1)
-function CellBorders(Grid: TPixieTableGrid; const Cols: TPixieBordersArray;
-  Col, Row: Integer): TPixieBorders;
+// Borders of the rows on the edges of their cells: the borders of a <tr> on
+// all its sides, of a row group on the outer sides of its rows
+procedure GetRowBorders(Grid: TPixieTableGrid; var Rows: TPixieBordersArray);
+var
+  R: Integer;
+  RowEl, Group: TPixieElement;
+  B: TPixieBorders;
+
+  function GroupOf(Idx: Integer): TPixieElement;
+  begin
+    Result := nil;
+    if (Idx < 0) or (Idx >= Grid.RowsCount) or
+       (Grid.GetRow(Idx).ElRow = nil) then
+      Exit;
+    Result := TPixieRenderItem(Grid.GetRow(Idx).ElRow).SrcEl.Parent;
+    if (Result <> nil) and not (Result.Css.Display in [displayTableRowGroup,
+       displayTableHeaderGroup, displayTableFooterGroup]) then
+      Result := nil;
+  end;
+
+begin
+  SetLength(Rows, Grid.RowsCount);
+  for R := 0 to Grid.RowsCount - 1 do
+  begin
+    Rows[R].Init;
+    if Grid.GetRow(R).ElRow = nil then
+      Continue;
+    RowEl := TPixieRenderItem(Grid.GetRow(R).ElRow).SrcEl;
+    Rows[R].InitFromCss(RowEl.Css.CssBorders);
+
+    Group := GroupOf(R);
+    if Group = nil then
+      Continue;
+    B.Init;
+    B.InitFromCss(Group.Css.CssBorders);
+    Rows[R].Left := CollapsedBorder(Rows[R].Left, B.Left);
+    Rows[R].Right := CollapsedBorder(Rows[R].Right, B.Right);
+    if GroupOf(R - 1) <> Group then
+      Rows[R].Top := CollapsedBorder(Rows[R].Top, B.Top);
+    if GroupOf(R + 1) <> Group then
+      Rows[R].Bottom := CollapsedBorder(Rows[R].Bottom, B.Bottom);
+  end;
+end;
+
+// Borders of the cell that starts in the slot with the borders of its rows
+// and columns on its edges; on ties the cell wins over a row, a row over a
+// column (CSS 2.1, 17.6.2.1)
+function CellBorders(Grid: TPixieTableGrid;
+  const Rows, Cols: TPixieBordersArray; Col, Row: Integer): TPixieBorders;
 var
   PC: PPixieTableCell;
-  K, Last: Integer;
+  K, Last, LastRow: Integer;
 begin
   PC := Grid.GetCell(Col, Row);
   Result.Init;
   Result.InitFromCss(TPixieRenderItem(PC^.El).Css.CssBorders);
   Last := Min(Col + PC^.Colspan, Grid.ColsCount) - 1;
+  LastRow := Min(Row + PC^.Rowspan, Grid.RowsCount) - 1;
+  for K := Row to LastRow do
+  begin
+    if Col = 0 then
+      Result.Left := CollapsedBorder(Result.Left, Rows[K].Left);
+    if Last = Grid.ColsCount - 1 then
+      Result.Right := CollapsedBorder(Result.Right, Rows[K].Right);
+  end;
+  Result.Top := CollapsedBorder(Result.Top, Rows[Row].Top);
+  Result.Bottom := CollapsedBorder(Result.Bottom, Rows[LastRow].Bottom);
+
   Result.Left := CollapsedBorder(Result.Left, Cols[Col].Left);
   Result.Right := CollapsedBorder(Result.Right, Cols[Last].Right);
   for K := Col to Last do
@@ -206,9 +262,9 @@ begin
 end;
 
 // border-collapse: every border is painted once. The borders of a cell are
-// its own and those of its columns (CellBorders). A border between two cells
-// is painted by the right or lower cell, with the border that wins the
-// conflict. An edge of the table is painted by the table when its border
+// its own and those of its rows and columns (CellBorders). A border between
+// two cells is painted by the right or lower cell, with the border that wins
+// the conflict. An edge of the table is painted by the table when its border
 // wins over all cells along the edge, otherwise by the cells.
 // A cell's box holds half of the borders around it, the table's box half of
 // the widest border along each of its edges (CSS 2.1, 17.6.2)
@@ -224,10 +280,11 @@ var
   WL, WT, WR, WB: TPixiePixel;
   Half: TPixieMargins;
   C, R: Integer;
-  Cols: TPixieBordersArray;
+  Rows, Cols: TPixieBordersArray;
 begin
   if Grid.RowsCount = 0 then Exit;
   Half.Init;
+  GetRowBorders(Grid, Rows);
   GetColumnBorders(Table.SrcEl, Grid.ColsCount, Cols);
   Tb.Init;
   Tb.InitFromCss(Table.Css.CssBorders);
@@ -242,7 +299,7 @@ begin
     begin
       PC := Grid.GetCell(Col, Row);
       if PC^.El = nil then Continue;
-      Own := CellBorders(Grid, Cols, Col, Row);
+      Own := CellBorders(Grid, Rows, Cols, Col, Row);
       if Col = 0 then
         TableL := TableL and not BorderWins(Own.Left, Tb.Left);
       if Row = 0 then
@@ -259,7 +316,7 @@ begin
       PC := Grid.GetCell(Col, Row);
       if PC^.El = nil then Continue;
       Cell := TPixieRenderItem(PC^.El);
-      Own := CellBorders(Grid, Cols, Col, Row);
+      Own := CellBorders(Grid, Rows, Cols, Col, Row);
       AtL := Col = 0;
       AtT := Row = 0;
       AtR := Col + PC^.Colspan >= Grid.ColsCount;
@@ -280,7 +337,7 @@ begin
         Other := CellAt(Grid, Col - 1, Row, C, R);
         if Other <> nil then
         begin
-          Nb := CellBorders(Grid, Cols, C, R);
+          Nb := CellBorders(Grid, Rows, Cols, C, R);
           Own.Left := CollapsedBorder(Nb.Right, Own.Left);
         end;
       end;
@@ -302,7 +359,7 @@ begin
         Other := CellAt(Grid, Col, Row - 1, C, R);
         if Other <> nil then
         begin
-          Nb := CellBorders(Grid, Cols, C, R);
+          Nb := CellBorders(Grid, Rows, Cols, C, R);
           Own.Top := CollapsedBorder(Nb.Bottom, Own.Top);
         end;
       end;
@@ -328,7 +385,7 @@ begin
         Other := CellAt(Grid, Col + PC^.Colspan, Row, C, R);
         if Other <> nil then
         begin
-          Nb := CellBorders(Grid, Cols, C, R);
+          Nb := CellBorders(Grid, Rows, Cols, C, R);
           WR := UsedBorderWidth(CollapsedBorder(Own.Right, Nb.Left));
           Own.Right.Width := 0;
         end;
@@ -353,7 +410,7 @@ begin
         Other := CellAt(Grid, Col, Row + PC^.Rowspan, C, R);
         if Other <> nil then
         begin
-          Nb := CellBorders(Grid, Cols, C, R);
+          Nb := CellBorders(Grid, Rows, Cols, C, R);
           WB := UsedBorderWidth(CollapsedBorder(Own.Bottom, Nb.Top));
           Own.Bottom.Width := 0;
         end;
