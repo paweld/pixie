@@ -275,6 +275,13 @@ type
     // elements render untransformed there rather than mis-placed.
     function SupportsTransform: Boolean; virtual;
 
+    // Hyperlinks: a canvas that keeps them in its output (PDF) returns True
+    // from CollectsLinks and records each link area; the others ignore them.
+    // Url is absolute or a '#name' fragment of the document, R is in pixels.
+    function CollectsLinks: Boolean; virtual;
+    procedure AddLinkArea(const Url: string;
+      const R: TPixiePosition); virtual;
+
     // View size hint for render targets that need explicit sizing
     procedure SetViewSize(W, H: Integer; ACanvasScale: Single = 1); virtual;
     // Scale/zoom — applies a uniform scale transform to all drawing
@@ -838,6 +845,16 @@ end;
 function TPixieCanvas.SupportsTransform: Boolean;
 begin
   Result := True;
+end;
+
+function TPixieCanvas.CollectsLinks: Boolean;
+begin
+  Result := False;
+end;
+
+procedure TPixieCanvas.AddLinkArea(const Url: string;
+  const R: TPixiePosition);
+begin
 end;
 
 end.

@@ -114,6 +114,12 @@ type
     procedure OnAnchorClick(const Url: string;
       El: TObject); virtual; abstract;
     function OnElementClick(El: TObject): Boolean; virtual;
+    // Hyperlinks, for canvases that keep them (PDF). CollectsLinks is False
+    // by default, so elements do not compute link areas for the screen.
+    // Href is as written in the document, R in drawing coordinates.
+    function CollectsLinks: Boolean; virtual;
+    procedure AddLinkArea(const Href: string;
+      const R: TPixiePosition); virtual;
     procedure OnMouseEvent(El: TObject;
       Event: TPixieMouseEvent); virtual; abstract;
     procedure SetCursor(const Cursor: string); virtual; abstract;
@@ -182,6 +188,16 @@ begin
   AspectOnly := False;
   AspectRatio := 0;
   GetImageSize(Src, BaseUrl, Sz);
+end;
+
+function TPixieContainer.CollectsLinks: Boolean;
+begin
+  Result := False;
+end;
+
+procedure TPixieContainer.AddLinkArea(const Href: string;
+  const R: TPixiePosition);
+begin
 end;
 
 function TPixieContainer.GetAnimatedImage(const Src,

@@ -67,6 +67,7 @@ type
     FDevicePixelRatio: Double;
 
     function ResolveUrl(const Src, ABaseUrl: string): string;
+    function ResolveLinkUrl(const Href: string): string;
     function CacheKey(const Src, ABaseUrl: string): string;
     function TryGetCachedHandle(const Key: string;
       out Handle: TPixieImageHandle): Boolean;
@@ -182,6 +183,9 @@ type
     procedure Link(Doc: TObject; El: TObject); override;
     procedure OnAnchorClick(const Url: string; El: TObject); override;
     function OnElementClick(El: TObject): Boolean; override;
+    function CollectsLinks: Boolean; override;
+    procedure AddLinkArea(const Href: string;
+      const R: TPixiePosition); override;
     procedure OnMouseEvent(El: TObject; Event: TPixieMouseEvent); override;
     procedure SetCursor(const ACursor: string); override;
 
@@ -1342,6 +1346,64 @@ procedure TPixieNativeContainer.OnAnchorClick(const Url: string;
 begin
   if Assigned(FOnAnchorClick) then
     FOnAnchorClick(Self, El, Url);
+end;
+
+// Target of a link for the output: a '#name' fragment and a URL with a
+// scheme (https:, mailto:, ...) are kept, other references are resolved
+// against the base URL, and a local file becomes a file:// URL.
+// javascript: links have no meaning outside a browser and are dropped.
+function TPixieNativeContainer.ResolveLinkUrl(const Href: string): string;
+var
+  H: string;
+  I: Integer;
+begin
+  Result := '';
+  H := Trim(Href);
+  if H = '' then
+    Exit;
+  if H[1] = '#' then
+    Exit(H);
+
+  // Scheme: a letter, then letters, digits, '+', '-' or '.', then ':'.
+  // A single letter before ':' is a Windows drive, not a scheme.
+  I := 1;
+  while (I <= Length(H)) and
+        CharInSet(H[I], ['A'..'Z', 'a'..'z', '0'..'9', '+', '-', '.']) do
+    Inc(I);
+  if (I > 2) and (I <= Length(H)) and (H[I] = ':') and
+     CharInSet(H[1], ['A'..'Z', 'a'..'z']) then
+  begin
+    if not SameText(Copy(H, 1, I - 1), 'javascript') then
+      Result := H;
+    Exit;
+  end;
+
+  Result := ResolveUrl(H, '');
+  if System.Pos('://', Result) = 0 then
+  begin
+    Result := StringReplace(ExpandFileName(Result), '\', '/',
+      [rfReplaceAll]);
+    if (Result <> '') and (Result[1] <> '/') then
+      Result := '/' + Result;
+    Result := 'file://' + Result;
+  end;
+end;
+
+function TPixieNativeContainer.CollectsLinks: Boolean;
+begin
+  Result := (FCanvas <> nil) and FCanvas.CollectsLinks;
+end;
+
+procedure TPixieNativeContainer.AddLinkArea(const Href: string;
+  const R: TPixiePosition);
+var
+  Url: string;
+begin
+  if FCanvas = nil then
+    Exit;
+  Url := ResolveLinkUrl(Href);
+  if Url <> '' then
+    FCanvas.AddLinkArea(Url, R);
 end;
 
 function TPixieNativeContainer.OnElementClick(El: TObject): Boolean;

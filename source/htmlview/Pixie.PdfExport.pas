@@ -40,6 +40,7 @@ type
     FBaseUrl: string;
     FOnFetchUrl: TPixieFetchUrlEvent;
     FFontEmbedding: TPixiePdfFontEmbedding;
+    FCreateLinks: Boolean;
     procedure GetPageDimensions(out W, H: Single);
   public
     constructor Create;
@@ -61,6 +62,8 @@ type
     // pfeFullFont: embed the whole font files; pfeNone: embed no fonts
     property FontEmbedding: TPixiePdfFontEmbedding read FFontEmbedding
       write FFontEmbedding;
+    // Clickable links (<a href>) in the PDF; True by default
+    property CreateLinks: Boolean read FCreateLinks write FCreateLinks;
   end;
 
 implementation
@@ -209,6 +212,7 @@ begin
   FPageSize := ppsA4;
   FMargins := TPixiePdfMargins.Create(72, 72, 72, 72); // 1 inch all sides
   FFontEmbedding := pfeSubset;
+  FCreateLinks := True;
 end;
 
 destructor TPixiePdfExport.Destroy;
@@ -361,6 +365,7 @@ begin
     Canvas := TPixiePdfCanvas.Create(Writer, FontCache);
     try
       Canvas.FontEmbedding := FFontEmbedding;
+      Canvas.CreateLinks := FCreateLinks;
       Container := TPixieNativeContainer.Create(Canvas);
       try
         Container.DefaultFontSize := 16;

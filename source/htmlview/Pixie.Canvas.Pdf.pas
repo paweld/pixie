@@ -72,6 +72,17 @@ type
 
   TPixiePdfFontInfoList = TObjectList<TPixiePdfFontInfo>;
 
+  { TPixiePdfLinkInfo }
+
+  // A link area on a page, in PDF points
+  TPixiePdfLinkInfo = class
+    Page: TPixiePdfObject;
+    X1, Y1, X2, Y2: Single;
+    Url: string;              // absolute URL or '#name'
+  end;
+
+  TPixiePdfLinkInfoList = TObjectList<TPixiePdfLinkInfo>;
+
   { TPixiePdfImageInfo }
 
   TPixiePdfImageInfo = class
@@ -114,6 +125,8 @@ type
     FOpacityStack: array[0..31] of Single;
     FOpacityTop: Integer;
     FFontEmbedding: TPixiePdfFontEmbedding;
+    FLinks: TPixiePdfLinkInfoList;
+    FCreateLinks: Boolean;
 
     procedure Emit(const S: AnsiString);
     procedure EmitLn(const S: AnsiString);
@@ -145,6 +158,7 @@ type
     procedure BuildFontObjects(Face: TPixiePdfFontFace);
     procedure BuildSimpleFontObjects(Face: TPixiePdfFontFace);
     procedure FinalizeFonts;
+    procedure FinalizeLinks;
     procedure FinalizePageResources;
     {$IFDEF FPC}
     function LoadImageFPImage(const Data: TBytes): TPixieImageHandle;
@@ -238,6 +252,10 @@ type
     procedure ConcatMatrix(A, B, C, D, E, F: Single); override;
     function SupportsTransform: Boolean; override;
 
+    function CollectsLinks: Boolean; override;
+    procedure AddLinkArea(const Url: string;
+      const R: TPixiePosition); override;
+
     // Off-screen + image export — not meaningful for the PDF canvas
     // (PDF is itself a destination format). Stubs satisfy the abstract
     // contract on TPixieCanvas.
@@ -251,6 +269,8 @@ type
     // Set before painting; pfeSubset by default
     property FontEmbedding: TPixiePdfFontEmbedding read FFontEmbedding
       write FFontEmbedding;
+    // Write the links of the document as link annotations; True by default
+    property CreateLinks: Boolean read FCreateLinks write FCreateLinks;
   end;
 
 implementation
@@ -318,10 +338,13 @@ begin
   FShadingCounter := 0;
   FOpacityTop := -1;
   FFontEmbedding := pfeSubset;
+  FLinks := TPixiePdfLinkInfoList.Create(True);
+  FCreateLinks := True;
 end;
 
 destructor TPixiePdfCanvas.Destroy;
 begin
+  FLinks.Free;
   FAllPages.Free;
   FContentStream.Free;
   FImages.Free;
@@ -1157,6 +1180,65 @@ begin
     BuildFontObjects(FFaces[I]);
 end;
 
+// PDF string of a URI: UTF-8 with bytes outside printable ASCII
+// percent-encoded, as URIs in link actions are 7-bit ASCII
+function PdfUriString(const Url: string): AnsiString;
+const
+  HexDigits: array[0..15] of AnsiChar = '0123456789ABCDEF';
+var
+  U8: RawByteString;
+  I: Integer;
+  B: Byte;
+begin
+  {$IFDEF FPC}
+  U8 := RawByteString(Url);
+  {$ELSE}
+  U8 := UTF8Encode(Url);
+  {$ENDIF}
+  Result := '(';
+  for I := 1 to Length(U8) do
+  begin
+    B := Ord(U8[I]);
+    if (B <= 32) or (B >= 127) then
+      Result := Result + '%' + HexDigits[B shr 4] + HexDigits[B and 15]
+    else if AnsiChar(B) in ['(', ')', '\'] then
+      Result := Result + '\' + AnsiChar(B)
+    else
+      Result := Result + AnsiChar(B);
+  end;
+  Result := Result + ')';
+end;
+
+// Link annotations, listed in /Annots of their pages
+procedure TPixiePdfCanvas.FinalizeLinks;
+var
+  I, J: Integer;
+  Link: TPixiePdfLinkInfo;
+  Annot: TPixiePdfObject;
+  Annots: AnsiString;
+begin
+  for I := 0 to FAllPages.Count - 1 do
+  begin
+    Annots := '';
+    for J := 0 to FLinks.Count - 1 do
+    begin
+      Link := FLinks[J];
+      if (Link.Page <> FAllPages[I]) or (Link.Url[1] = '#') then
+        Continue;
+      Annot := FWriter.AllocObject;
+      Annot.AddEntry('Type', '/Annot');
+      Annot.AddEntry('Subtype', '/Link');
+      Annot.AddEntry('Rect', PdfRect(Link.X1, Link.Y1, Link.X2, Link.Y2));
+      Annot.AddEntry('Border', '[0 0 0]');
+      Annot.AddEntry('A', '<< /S /URI /URI ' + PdfUriString(Link.Url) +
+        ' >>');
+      Annots := Annots + PdfRef(Annot.Id) + ' ';
+    end;
+    if Annots <> '' then
+      FAllPages[I].SetEntry('Annots', '[' + Annots + ']');
+  end;
+end;
+
 procedure TPixiePdfCanvas.FinalizePageResources;
 var
   I, J: Integer;
@@ -1234,6 +1316,7 @@ var
 begin
   // Finalize all font objects and assign resources to pages
   FinalizeFonts;
+  FinalizeLinks;
   FinalizePageResources;
 
   // Build combined resource string
@@ -2388,6 +2471,29 @@ begin
   EmitLn(PdfFloat(A) + ' ' + PdfFloat(B) + ' ' +
          PdfFloat(C) + ' ' + PdfFloat(D) + ' ' +
          PdfFloat(PxToPt(E)) + ' ' + PdfFloat(PxToY(F)) + ' cm');
+end;
+
+function TPixiePdfCanvas.CollectsLinks: Boolean;
+begin
+  Result := FCreateLinks and (FCurrentPage <> nil);
+end;
+
+procedure TPixiePdfCanvas.AddLinkArea(const Url: string;
+  const R: TPixiePosition);
+var
+  Link: TPixiePdfLinkInfo;
+begin
+  if not CollectsLinks or (Url = '') or (R.Width <= 0) or
+     (R.Height <= 0) then
+    Exit;
+  Link := TPixiePdfLinkInfo.Create;
+  Link.Page := FCurrentPage;
+  Link.Url := Url;
+  Link.X1 := PxToPt(R.X);
+  Link.Y1 := PxToY(R.Y + R.Height);
+  Link.X2 := PxToPt(R.X + R.Width);
+  Link.Y2 := PxToY(R.Y);
+  FLinks.Add(Link);
 end;
 
 function TPixiePdfCanvas.SupportsTransform: Boolean;
