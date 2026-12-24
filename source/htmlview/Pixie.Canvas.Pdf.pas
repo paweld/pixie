@@ -17,6 +17,21 @@ uses
 
 type
   TPixieUInt16List = TList<UInt16>;
+
+  // How fonts are embedded in the PDF: only the glyphs used in the document
+  // (smaller files) or the whole font file (the text stays editable with
+  // any glyph of the font)
+  // How fonts are written to the PDF: pfeSubset embeds only the glyphs used
+  // in the document (small files), pfeFullFont embeds the whole font files,
+  // pfeNone embeds no font data at all (smallest files; the viewer draws the
+  // text with an installed font of that name or a substitute, so the result
+  // depends on the reader's system). The font files are still needed to
+  // lay out the text.
+  TPixiePdfFontEmbedding = (pfeSubset, pfeFullFont, pfeNone);
+
+  TPixieUInt32List = TList<UInt32>;
+  TPixieIntegerList = TList<Integer>;
+  TPixieCodepointIndexMap = TDictionary<UInt32, Integer>;
   TPixiePdfObjectRefList = TList<TPixiePdfObject>;
 
   { TPixiePdfFontFace }
@@ -32,6 +47,12 @@ type
     FontFileObjId: Integer;
     ToUnicodeObjId: Integer;
     UsedGlyphs: TPixieGlyphMap; // glyph ID -> codepoint
+    // pfeNone: text is written with one-byte character codes of simple
+    // TrueType fonts; each run of 255 characters gets its own font object
+    // ("code page", resource names F1, F1_1, F1_2...)
+    Chars: TPixieUInt32List;            // code index -> codepoint
+    CharCodes: TPixieCodepointIndexMap; // codepoint -> code index
+    PageObjIds: TPixieIntegerList;      // font object id of each code page
     constructor Create;
     destructor Destroy; override;
   end;
@@ -92,6 +113,7 @@ type
     FResourceShading: AnsiString;
     FOpacityStack: array[0..31] of Single;
     FOpacityTop: Integer;
+    FFontEmbedding: TPixiePdfFontEmbedding;
 
     procedure Emit(const S: AnsiString);
     procedure EmitLn(const S: AnsiString);
@@ -105,6 +127,8 @@ type
       Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
     function AllocFontName: AnsiString;
     function FindOrCreateFace(TtFont: TPixieTrueTypeFont): TPixiePdfFontFace;
+    function SimpleFontCode(Face: TPixiePdfFontFace; Codepoint: UInt32;
+      out Page: Integer): Integer;
     function AllocImageName: AnsiString;
     function AllocGsName: AnsiString;
     function AllocShadingName: AnsiString;
@@ -119,6 +143,7 @@ type
     procedure EmitClipPath(X, Y, W, H: Single;
       const Radius: TPixieBorderRadiuses);
     procedure BuildFontObjects(Face: TPixiePdfFontFace);
+    procedure BuildSimpleFontObjects(Face: TPixiePdfFontFace);
     procedure FinalizeFonts;
     procedure FinalizePageResources;
     {$IFDEF FPC}
@@ -223,6 +248,9 @@ type
     procedure SaveAsBmp(Stream: TStream); override;
 
     property Writer: TPixiePdfWriter read FWriter;
+    // Set before painting; pfeSubset by default
+    property FontEmbedding: TPixiePdfFontEmbedding read FFontEmbedding
+      write FFontEmbedding;
   end;
 
 implementation
@@ -246,12 +274,27 @@ constructor TPixiePdfFontFace.Create;
 begin
   inherited Create;
   UsedGlyphs := TPixieGlyphMap.Create;
+  Chars := TPixieUInt32List.Create;
+  CharCodes := TPixieCodepointIndexMap.Create;
+  PageObjIds := TPixieIntegerList.Create;
 end;
 
 destructor TPixiePdfFontFace.Destroy;
 begin
+  PageObjIds.Free;
+  CharCodes.Free;
+  Chars.Free;
   UsedGlyphs.Free;
   inherited;
+end;
+
+// Resource name of a code page of a not embedded font
+function FacePageName(Face: TPixiePdfFontFace; Page: Integer): AnsiString;
+begin
+  if Page = 0 then
+    Result := Face.PdfName
+  else
+    Result := Face.PdfName + '_' + AnsiString(IntToStr(Page));
 end;
 
 // ---------------------------------------------------------------------------
@@ -274,6 +317,7 @@ begin
   FGsCounter := 0;
   FShadingCounter := 0;
   FOpacityTop := -1;
+  FFontEmbedding := pfeSubset;
 end;
 
 destructor TPixiePdfCanvas.Destroy;
@@ -501,6 +545,22 @@ begin
   Result.TtFont := TtFont;
   Result.PdfName := AllocFontName;
   FFaces.Add(Result);
+end;
+
+function TPixiePdfCanvas.SimpleFontCode(Face: TPixiePdfFontFace;
+  Codepoint: UInt32; out Page: Integer): Integer;
+var
+  Idx: Integer;
+begin
+  if not Face.CharCodes.TryGetValue(Codepoint, Idx) then
+  begin
+    Idx := Face.Chars.Count;
+    Face.Chars.Add(Codepoint);
+    Face.CharCodes.Add(Codepoint, Idx);
+  end;
+  // Codes 1..255; code 0 is left unused
+  Page := Idx div 255;
+  Result := Idx mod 255 + 1;
 end;
 
 function TPixiePdfCanvas.AllocImageName: AnsiString;
@@ -746,11 +806,11 @@ begin
 end;
 
 // PDF name of the embedded font: the PostScript name (or the family name)
-// without characters that are not allowed in a name, prefixed with a
-// six-letter subset tag derived from the glyph set, as PDF requires for
+// without characters that are not allowed in a name; a subset is prefixed
+// with a six-letter tag derived from the glyph set, as PDF requires for
 // font subsets (e.g. ABCDEF+PTSans-Regular)
 function PdfFontBaseName(TtFont: TPixieTrueTypeFont;
-  UsedGlyphs: TPixieGlyphMap): AnsiString;
+  UsedGlyphs: TPixieGlyphMap; Subset: Boolean): AnsiString;
 var
   Name, Tag: AnsiString;
   S: string;
@@ -769,6 +829,8 @@ begin
       Name := Name + AnsiChar(S[I]);
   if Name = '' then
     Name := 'Font';
+  if not Subset then
+    Exit(Name);
 
   // Hash of the name and the glyph ids, independent of the map order
   Hash := 2166136261;
@@ -800,16 +862,39 @@ var
   Flags: Integer;
   Asc, Desc: Single;
   BaseName: AnsiString;
+  FullData: TBytes;
+  Subset: Boolean;
 begin
   if Face.TtFont = nil then Exit;
+  if FFontEmbedding = pfeNone then
+  begin
+    BuildSimpleFontObjects(Face);
+    Exit;
+  end;
 
   Scale := 1000.0 / Face.TtFont.UnitsPerEm;
-  BaseName := PdfFontBaseName(Face.TtFont, Face.UsedGlyphs);
 
-  // 1. FontFile2 — Flate-compressed subset .ttf
+  // 1. FontFile2 — Flate-compressed .ttf, the subset or the whole font.
+  // A font collection (.ttc) cannot be embedded as it is, so its font is
+  // always written as a subset.
+  FullData := Face.TtFont.GetFullData;
+  Subset := (FFontEmbedding = pfeSubset) or
+    ((Length(FullData) >= 4) and (FullData[0] = Ord('t')) and
+     (FullData[1] = Ord('t')) and (FullData[2] = Ord('c')) and
+     (FullData[3] = Ord('f')));
+  if Subset then
+  begin
+    FontData := Face.TtFont.BuildSubsetFont(Face.UsedGlyphs);
+    // BuildSubsetFont returns the whole font when it cannot subset it
+    if Pointer(FontData) = Pointer(FullData) then
+      Subset := False;
+  end
+  else
+    FontData := FullData;
+  BaseName := PdfFontBaseName(Face.TtFont, Face.UsedGlyphs, Subset);
+
   FontFile := FWriter.AllocObject;
   Face.FontFileObjId := FontFile.Id;
-  FontData := Face.TtFont.BuildSubsetFont(Face.UsedGlyphs);
   FontFile.AddEntry('Length1', AnsiString(IntToStr(Length(FontData))));
   FontFile.SetStream(FontData, True);
 
@@ -941,6 +1026,127 @@ begin
   Type0.AddEntry('ToUnicode', PdfRef(ToUnicode.Id));
 end;
 
+// Glyph name of a character for the /Differences encoding of a not embedded
+// font: the standard name for ASCII, uniXXXX (or uXXXXX) for the rest, which
+// viewers map back to Unicode to find the glyph in the installed font
+function PdfGlyphName(Cp: UInt32): AnsiString;
+const
+  AsciiNames: array[32..126] of AnsiString = (
+    'space', 'exclam', 'quotedbl', 'numbersign', 'dollar', 'percent',
+    'ampersand', 'quotesingle', 'parenleft', 'parenright', 'asterisk',
+    'plus', 'comma', 'hyphen', 'period', 'slash', 'zero', 'one', 'two',
+    'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'colon',
+    'semicolon', 'less', 'equal', 'greater', 'question', 'at',
+    'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K', 'L', 'M',
+    'N', 'O', 'P', 'Q', 'R', 'S', 'T', 'U', 'V', 'W', 'X', 'Y', 'Z',
+    'bracketleft', 'backslash', 'bracketright', 'asciicircum',
+    'underscore', 'grave',
+    'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
+    'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
+    'braceleft', 'bar', 'braceright', 'asciitilde');
+begin
+  if (Cp >= 32) and (Cp <= 126) then
+    Result := AsciiNames[Cp]
+  else if Cp <= $FFFF then
+    Result := 'uni' + AnsiString(IntToHex(Cp, 4))
+  else
+    Result := 'u' + AnsiString(IntToHex(Cp, 5));
+end;
+
+// pfeNone: a font descriptor without font file, shared by simple TrueType
+// fonts with one-byte codes, 255 characters each, carrying the glyph names,
+// the widths used for the layout and a ToUnicode map
+procedure TPixiePdfCanvas.BuildSimpleFontObjects(Face: TPixiePdfFontFace);
+var
+  Descriptor, Font, ToUnicode: TPixiePdfObject;
+  BaseName, Diffs, Widths, CmapStr: AnsiString;
+  Scale: Single;
+  Flags, Page, First, Count, K: Integer;
+  Cp: UInt32;
+begin
+  if Face.Chars.Count = 0 then Exit;
+  Scale := 1000.0 / Face.TtFont.UnitsPerEm;
+  BaseName := PdfFontBaseName(Face.TtFont, Face.UsedGlyphs, False);
+
+  Descriptor := FWriter.AllocObject;
+  Face.DescriptorObjId := Descriptor.Id;
+  Flags := 32; // Nonsymbolic
+  if Face.TtFont.ItalicAngle <> 0 then
+    Flags := Flags or 64; // Italic
+  if Face.TtFont.WeightClass >= 700 then
+    Flags := Flags or (1 shl 18); // ForceBold
+  Descriptor.AddEntry('Type', '/FontDescriptor');
+  Descriptor.AddEntry('FontName', '/' + BaseName);
+  Descriptor.AddEntry('Flags', AnsiString(IntToStr(Flags)));
+  Descriptor.AddEntry('FontBBox', PdfRect(
+    Face.TtFont.BBoxXMin * Scale,
+    Face.TtFont.BBoxYMin * Scale,
+    Face.TtFont.BBoxXMax * Scale,
+    Face.TtFont.BBoxYMax * Scale));
+  Descriptor.AddEntry('ItalicAngle', PdfFloat(Face.TtFont.ItalicAngle));
+  Descriptor.AddEntry('Ascent', PdfFloat(Face.TtFont.Ascent * Scale));
+  Descriptor.AddEntry('Descent', PdfFloat(Face.TtFont.Descent * Scale));
+  Descriptor.AddEntry('CapHeight',
+    PdfFloat(Face.TtFont.CapHeight * Scale));
+  Descriptor.AddEntry('StemV', '80');
+
+  for Page := 0 to (Face.Chars.Count - 1) div 255 do
+  begin
+    First := Page * 255;
+    Count := Min(255, Face.Chars.Count - First);
+    Diffs := '[1';
+    Widths := '[';
+    CmapStr :=
+      '/CIDInit /ProcSet findresource begin'#10 +
+      '12 dict begin'#10 +
+      'begincmap'#10 +
+      '/CIDSystemInfo'#10 +
+      '<< /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def'#10 +
+      '/CMapName /Adobe-Identity-UCS def'#10 +
+      '/CMapType 2 def'#10 +
+      '1 begincodespacerange'#10 +
+      '<00> <FF>'#10 +
+      'endcodespacerange'#10;
+    for K := 0 to Count - 1 do
+    begin
+      Cp := Face.Chars[First + K];
+      Diffs := Diffs + ' /' + PdfGlyphName(Cp);
+      Widths := Widths + PdfFloat(Face.TtFont.GetGlyphWidth(
+        Face.TtFont.CharToGlyph(Cp)) * Scale) + ' ';
+      if K mod 100 = 0 then
+        CmapStr := CmapStr + AnsiString(IntToStr(Min(100, Count - K))) +
+          ' beginbfchar'#10;
+      CmapStr := CmapStr + '<' + AnsiString(IntToHex(K + 1, 2)) + '> <' +
+        CodepointToUtf16Hex(Cp) + '>'#10;
+      if (K mod 100 = 99) or (K = Count - 1) then
+        CmapStr := CmapStr + 'endbfchar'#10;
+    end;
+    Diffs := Diffs + ']';
+    Widths := Widths + ']';
+    CmapStr := CmapStr +
+      'endcmap'#10 +
+      'CMapName currentdict /CMap defineresource pop'#10 +
+      'end'#10 +
+      'end'#10;
+
+    ToUnicode := FWriter.AllocObject;
+    ToUnicode.SetStream(TEncoding.ASCII.GetBytes(string(CmapStr)), True);
+
+    Font := FWriter.AllocObject;
+    Font.AddEntry('Type', '/Font');
+    Font.AddEntry('Subtype', '/TrueType');
+    Font.AddEntry('BaseFont', '/' + BaseName);
+    Font.AddEntry('FirstChar', '1');
+    Font.AddEntry('LastChar', AnsiString(IntToStr(Count)));
+    Font.AddEntry('Widths', Widths);
+    Font.AddEntry('FontDescriptor', PdfRef(Descriptor.Id));
+    Font.AddEntry('Encoding', '<< /Type /Encoding /BaseEncoding ' +
+      '/WinAnsiEncoding /Differences ' + Diffs + ' >>');
+    Font.AddEntry('ToUnicode', PdfRef(ToUnicode.Id));
+    Face.PageObjIds.Add(Font.Id);
+  end;
+end;
+
 procedure TPixiePdfCanvas.FinalizeFonts;
 var
   I: Integer;
@@ -951,7 +1157,7 @@ end;
 
 procedure TPixiePdfCanvas.FinalizePageResources;
 var
-  I: Integer;
+  I, J: Integer;
   FontsDict, XObjDict: AnsiString;
 begin
   // Build font resource dictionary string
@@ -961,6 +1167,9 @@ begin
     if FFaces[I].Type0ObjId <> 0 then
       FontsDict := FontsDict + '/' + FFaces[I].PdfName + ' ' +
         PdfRef(FFaces[I].Type0ObjId) + ' ';
+    for J := 0 to FFaces[I].PageObjIds.Count - 1 do
+      FontsDict := FontsDict + '/' + FacePageName(FFaces[I], J) + ' ' +
+        PdfRef(FFaces[I].PageObjIds[J]) + ' ';
   end;
   FontsDict := FontsDict + '>>';
   FResourceFonts := FontsDict;
@@ -1570,15 +1779,16 @@ procedure TPixiePdfCanvas.DrawText(const Text: string;
   Handle: TPixieFontHandle; Color: TPixieWebColor;
   X, Y, W, H: Single);
 
-  procedure FlushRun(RunFont: TPixiePdfFontInfo; const Hex: AnsiString;
-    RunStartX, BaselineY: Single);
+  procedure FlushRun(RunFont: TPixiePdfFontInfo; RunPage: Integer;
+    const Hex: AnsiString; RunStartX, BaselineY: Single);
   var
     Pt: Single;
   begin
     if Hex = '' then Exit;
     Pt := RunFont.FontSize * 72.0 / 96.0;
     EmitLn('BT');
-    EmitLn('/' + RunFont.Face.PdfName + ' ' + PdfFloat(Pt) + ' Tf');
+    EmitLn('/' + FacePageName(RunFont.Face, RunPage) + ' ' + PdfFloat(Pt) +
+      ' Tf');
     EmitLn(PdfFloat(PxToPt(RunStartX)) + ' ' +
       PdfFloat(PxToY(BaselineY)) + ' Td');
     EmitLn('<' + Hex + '> Tj');
@@ -1593,6 +1803,7 @@ var
   GlyphId: UInt16;
   HexStr: AnsiString;
   UseFont: TPixiePdfFontInfo;
+  Code, Page, CurPage: Integer;
 begin
   if Handle = 0 then Exit;
   Info := TPixiePdfFontInfo(Handle);
@@ -1604,6 +1815,7 @@ begin
   SetPdfColor(Color, True);
 
   CurFont := Info;
+  CurPage := 0;
   CurX := X;
   RunStartX := X;
   HexStr := '';
@@ -1630,7 +1842,7 @@ begin
     // Font changed — flush the accumulated run
     if UseFont <> CurFont then
     begin
-      FlushRun(CurFont, HexStr, RunStartX, TextY);
+      FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
       HexStr := '';
       RunStartX := CurX;
       CurFont := UseFont;
@@ -1641,12 +1853,26 @@ begin
     RegisterFontUsedGlyph(CurFont, GlyphId, Codepoint);
     GlyphW := CurFont.TtFont.GetGlyphWidth(GlyphId) *
       (CurFont.FontSize / CurFont.TtFont.UnitsPerEm);
-    HexStr := HexStr + AnsiString(LowerCase(IntToHex(GlyphId, 4)));
+    if FFontEmbedding = pfeNone then
+    begin
+      // Not embedded: one-byte code in a code page of the font
+      Code := SimpleFontCode(CurFont.Face, Codepoint, Page);
+      if Page <> CurPage then
+      begin
+        FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
+        HexStr := '';
+        RunStartX := CurX;
+        CurPage := Page;
+      end;
+      HexStr := HexStr + AnsiString(LowerCase(IntToHex(Code, 2)));
+    end
+    else
+      HexStr := HexStr + AnsiString(LowerCase(IntToHex(GlyphId, 4)));
     CurX := CurX + GlyphW;
   end;
 
   // Flush remaining run
-  FlushRun(CurFont, HexStr, RunStartX, TextY);
+  FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
 end;
 
 function TPixiePdfCanvas.PtToPx(Pt: Single): TPixiePixel;

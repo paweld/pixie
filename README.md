@@ -190,7 +190,7 @@ Html := PixieMarkdownToHtml('# Title' + sLineBreak + sLineBreak +
 Export to PDF:
 
 ```pascal
-uses Pixie.PdfExport;
+uses Pixie.PdfExport, Pixie.Canvas.Pdf;
 
 var
   Pdf: TPixiePdfExport;
@@ -198,6 +198,7 @@ begin
   Pdf := TPixiePdfExport.Create;
   try
     Pdf.Title := 'My Document';
+    Pdf.FontEmbedding := pfeSubset; // pfeSubset (default): only the glyphs used; pfeFullFont: whole fonts; pfeNone: no fonts embedded
     Pdf.SaveToFile(PixieHtmlView1.Lines.Text, 'output.pdf');
   finally
     Pdf.Free;

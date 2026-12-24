@@ -39,6 +39,7 @@ type
     FUserCss: string;
     FBaseUrl: string;
     FOnFetchUrl: TPixieFetchUrlEvent;
+    FFontEmbedding: TPixiePdfFontEmbedding;
     procedure GetPageDimensions(out W, H: Single);
   public
     constructor Create;
@@ -56,6 +57,10 @@ type
     property UserCss: string read FUserCss write FUserCss;
     property BaseUrl: string read FBaseUrl write FBaseUrl;
     property OnFetchUrl: TPixieFetchUrlEvent read FOnFetchUrl write FOnFetchUrl;
+    // pfeSubset (default): embed only the glyphs used in the document;
+    // pfeFullFont: embed the whole font files; pfeNone: embed no fonts
+    property FontEmbedding: TPixiePdfFontEmbedding read FFontEmbedding
+      write FFontEmbedding;
   end;
 
 implementation
@@ -203,6 +208,7 @@ begin
   inherited Create;
   FPageSize := ppsA4;
   FMargins := TPixiePdfMargins.Create(72, 72, 72, 72); // 1 inch all sides
+  FFontEmbedding := pfeSubset;
 end;
 
 destructor TPixiePdfExport.Destroy;
@@ -354,6 +360,7 @@ begin
 
     Canvas := TPixiePdfCanvas.Create(Writer, FontCache);
     try
+      Canvas.FontEmbedding := FFontEmbedding;
       Container := TPixieNativeContainer.Create(Canvas);
       try
         Container.DefaultFontSize := 16;
