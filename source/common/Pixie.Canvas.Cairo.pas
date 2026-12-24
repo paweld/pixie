@@ -80,6 +80,7 @@ type
     procedure RoundedRectPath(X, Y, W, H: Single;
       const R: TPixieBorderRadiuses);
     procedure SetSourceColor(const C: TPixieWebColor);
+    function NewDrawLayout: PPangoLayout;
     procedure ApplyDashPattern;
     procedure ClearDashPattern;
     function FillSnappedSide(const Border: TPixieBorder;
@@ -269,6 +270,31 @@ begin
     Assigned(GFcConfigAppFontClear);
 end;
 
+// Pango 1.44+ functions, missing from the FPC bindings
+type
+  TPangoContextSetRoundGlyphPositions = procedure(Context: PPangoContext;
+    RoundPositions: gboolean); cdecl;
+  TPangoFontMetricsGetHeight = function(Metrics: PPangoFontMetrics): Integer;
+    cdecl;
+
+var
+  GPangoLoaded: Boolean;
+  GPangoLib: TLibHandle;
+  GPangoContextSetRoundGlyphPositions: TPangoContextSetRoundGlyphPositions;
+  GPangoFontMetricsGetHeight: TPangoFontMetricsGetHeight;
+
+procedure LoadPango;
+begin
+  if GPangoLoaded then Exit;
+  GPangoLoaded := True;
+  GPangoLib := LoadLibrary('libpango-1.0.so.0');
+  if GPangoLib = NilHandle then Exit;
+  @GPangoContextSetRoundGlyphPositions := GetProcedureAddress(GPangoLib,
+    'pango_context_set_round_glyph_positions');
+  @GPangoFontMetricsGetHeight := GetProcedureAddress(GPangoLib,
+    'pango_font_metrics_get_height');
+end;
+
 function MemFontDir: string;
 begin
   Result := IncludeTrailingPathDelimiter(GetTempDir(False)) +
@@ -298,6 +324,8 @@ begin
     UnloadLibrary(GPangoFt2Lib);
   if GFcLib <> NilHandle then
     UnloadLibrary(GFcLib);
+  if GPangoLib <> NilHandle then
+    UnloadLibrary(GPangoLib);
 end;
 
 function CheckCairoFont(const Name: string): Boolean;
@@ -448,6 +476,7 @@ end;
 constructor TPixieCairoCanvas.Create;
 var
   FontMap: PPangoFontMap;
+  Options: Pcairo_font_options_t;
 begin
   inherited Create;
   FCairo := nil;
@@ -464,6 +493,19 @@ begin
     FPersistentContext := pango_cairo_font_map_create_context(
       PPangoCairoFontMap(FontMap));
   FPangoContext := FPersistentContext;
+
+  // Lay out text with unhinted metrics and fractional glyph positions, as
+  // browsers do, so that text widths do not depend on the scale
+  if FPersistentContext <> nil then
+  begin
+    Options := cairo_font_options_create;
+    cairo_font_options_set_hint_metrics(Options, CAIRO_HINT_METRICS_OFF);
+    pango_cairo_context_set_font_options(FPersistentContext, Options);
+    cairo_font_options_destroy(Options);
+    LoadPango;
+    if Assigned(GPangoContextSetRoundGlyphPositions) then
+      GPangoContextSetRoundGlyphPositions(FPersistentContext, False);
+  end;
 end;
 
 destructor TPixieCairoCanvas.Destroy;
@@ -1093,7 +1135,7 @@ var
   Info: TPixieCairoFont;
   PFontDesc: PPangoFontDescription;
   PMetrics: PPangoFontMetrics;
-  PangoAscent, PangoDescent: Integer;
+  PangoAscent, PangoDescent, PangoHeight: Integer;
   ResolvedFamily: string;
 begin
   Result := 0;
@@ -1137,7 +1179,13 @@ begin
       PangoDescent := pango_font_metrics_get_descent(PMetrics);
       Metrics.Ascent := PangoAscent / PANGO_SCALE;
       Metrics.Descent := PangoDescent / PANGO_SCALE;
-      Metrics.Height := (PangoAscent + PangoDescent) / PANGO_SCALE;
+      // Height includes the line gap, as in the other canvases
+      PangoHeight := 0;
+      if Assigned(GPangoFontMetricsGetHeight) then
+        PangoHeight := GPangoFontMetricsGetHeight(PMetrics);
+      if PangoHeight < PangoAscent + PangoDescent then
+        PangoHeight := PangoAscent + PangoDescent;
+      Metrics.Height := PangoHeight / PANGO_SCALE;
       Metrics.XHeight := Descr.Size * 0.5;
       pango_font_metrics_unref(PMetrics);
     end
@@ -1248,11 +1296,21 @@ begin
     pango_layout_set_font_description(Layout, Info.FontDesc);
     pango_layout_set_text(Layout, PAnsiChar(Text), -1);
     pango_layout_set_width(Layout, -1); // no wrap
-    pango_layout_get_pixel_size(Layout, @PW, @PH);
-    Result := PW;
+    pango_layout_get_size(Layout, @PW, @PH);
+    Result := PW / PANGO_SCALE;
   finally
     g_object_unref(Layout);
   end;
+end;
+
+// Layout for painting in the context that measured the text, so that glyphs
+// are placed as measured
+function TPixieCairoCanvas.NewDrawLayout: PPangoLayout;
+begin
+  if FPangoContext <> nil then
+    Result := pango_layout_new(FPangoContext)
+  else
+    Result := pango_cairo_create_layout(FCairo);
 end;
 
 procedure TPixieCairoCanvas.DrawText(const Text: string;
@@ -1266,7 +1324,7 @@ begin
   Info := TPixieCairoFont(Handle);
   if Info.FontDesc = nil then Exit;
 
-  Layout := pango_cairo_create_layout(FCairo);
+  Layout := NewDrawLayout;
   try
     pango_layout_set_font_description(Layout, Info.FontDesc);
     pango_layout_set_text(Layout, PAnsiChar(Text), -1);
@@ -1293,7 +1351,7 @@ begin
   Info := TPixieCairoFont(Handle);
   if Info.FontDesc = nil then Exit;
 
-  Layout := pango_cairo_create_layout(FCairo);
+  Layout := NewDrawLayout;
   try
     pango_layout_set_font_description(Layout, Info.FontDesc);
     pango_layout_set_text(Layout, PAnsiChar(Text), -1);
