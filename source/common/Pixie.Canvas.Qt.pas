@@ -124,6 +124,11 @@ type
     function CreateFont(const Descr: TPixieFontDescription;
       out Metrics: TPixieFontMetrics): TPixieFontHandle; override;
     procedure DoDeleteFont(Handle: TPixieFontHandle); override;
+    {$IF DEFINED(LCLqt5) OR DEFINED(LCLqt6)}
+    function InstallFontFromMemory(Data: Pointer; Size: Integer;
+      out Handle: PtrUInt): Boolean; override;
+    procedure UninstallFont(Handle: PtrUInt); override;
+    {$ENDIF}
     function DoMeasureText(const Text: string;
       Handle: TPixieFontHandle): TPixiePixel; override;
     procedure DrawText(const Text: string; Handle: TPixieFontHandle;
@@ -1141,6 +1146,36 @@ begin
   if Handle <> 0 then
     TPixieQtFont(Handle).Free;
 end;
+
+{$IF DEFINED(LCLqt5) OR DEFINED(LCLqt6)}
+// @font-face fonts are registered as application fonts; Handle is the
+// QFontDatabase font id + 1, so that 0 stays invalid
+function TPixieQtCanvas.InstallFontFromMemory(Data: Pointer; Size: Integer;
+  out Handle: PtrUInt): Boolean;
+var
+  Bytes: QByteArrayH;
+  Id: Integer;
+begin
+  Result := False;
+  Handle := 0;
+  if (Data = nil) or (Size <= 0) then Exit;
+  Bytes := QByteArray_Create(PAnsiChar(Data), Size);
+  try
+    Id := QFontDatabase_addApplicationFontFromData(Bytes);
+  finally
+    QByteArray_Destroy(Bytes);
+  end;
+  if Id < 0 then Exit;
+  Handle := PtrUInt(Id) + 1;
+  Result := True;
+end;
+
+procedure TPixieQtCanvas.UninstallFont(Handle: PtrUInt);
+begin
+  if Handle <> 0 then
+    QFontDatabase_removeApplicationFont(Integer(Handle - 1));
+end;
+{$ENDIF}
 
 function TPixieQtCanvas.DoMeasureText(const Text: string;
   Handle: TPixieFontHandle): TPixiePixel;
