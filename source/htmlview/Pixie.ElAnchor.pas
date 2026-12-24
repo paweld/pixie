@@ -78,6 +78,12 @@ begin
   Cont := GetDocContainer;
   if (Cont = nil) or (Ri = nil) or not Cont.CollectsLinks then
     Exit;
+
+  // <a name="..."> is a link target like an id (reported by inherited Draw)
+  Href := GetAttr('name');
+  if (Href <> '') and (Href <> GetAttr('id')) then
+    AddLinkTarget(Href, X, Y, Clip, Ri);
+
   Href := GetAttr('href');
   if Href = '' then
     Exit;

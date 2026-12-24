@@ -186,6 +186,8 @@ type
     function CollectsLinks: Boolean; override;
     procedure AddLinkArea(const Href: string;
       const R: TPixiePosition); override;
+    procedure AddLinkTarget(const Name: string;
+      X, Y: TPixiePixel); override;
     procedure OnMouseEvent(El: TObject; Event: TPixieMouseEvent); override;
     procedure SetCursor(const ACursor: string); override;
 
@@ -1361,8 +1363,9 @@ begin
   H := Trim(Href);
   if H = '' then
     Exit;
+  // Fragment of this document; ids are compared after percent-decoding
   if H[1] = '#' then
-    Exit(H);
+    Exit('#' + PercentDecode(Copy(H, 2, MaxInt)));
 
   // Scheme: a letter, then letters, digits, '+', '-' or '.', then ':'.
   // A single letter before ':' is a Windows drive, not a scheme.
@@ -1404,6 +1407,13 @@ begin
   Url := ResolveLinkUrl(Href);
   if Url <> '' then
     FCanvas.AddLinkArea(Url, R);
+end;
+
+procedure TPixieNativeContainer.AddLinkTarget(const Name: string;
+  X, Y: TPixiePixel);
+begin
+  if FCanvas <> nil then
+    FCanvas.AddLinkTarget(Name, X, Y);
 end;
 
 function TPixieNativeContainer.OnElementClick(El: TObject): Boolean;

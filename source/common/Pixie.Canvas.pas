@@ -281,6 +281,8 @@ type
     function CollectsLinks: Boolean; virtual;
     procedure AddLinkArea(const Url: string;
       const R: TPixiePosition); virtual;
+    // Target of '#name' links: an element id (or <a name>) drawn at X, Y
+    procedure AddLinkTarget(const Name: string; X, Y: Single); virtual;
 
     // View size hint for render targets that need explicit sizing
     procedure SetViewSize(W, H: Integer; ACanvasScale: Single = 1); virtual;
@@ -854,6 +856,10 @@ end;
 
 procedure TPixieCanvas.AddLinkArea(const Url: string;
   const R: TPixiePosition);
+begin
+end;
+
+procedure TPixieCanvas.AddLinkTarget(const Name: string; X, Y: Single);
 begin
 end;
 

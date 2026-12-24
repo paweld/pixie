@@ -120,6 +120,10 @@ type
     function CollectsLinks: Boolean; virtual;
     procedure AddLinkArea(const Href: string;
       const R: TPixiePosition); virtual;
+    // Target of '#name' links: the top left corner of an element with an
+    // id (or of <a name>), in drawing coordinates
+    procedure AddLinkTarget(const Name: string;
+      X, Y: TPixiePixel); virtual;
     procedure OnMouseEvent(El: TObject;
       Event: TPixieMouseEvent); virtual; abstract;
     procedure SetCursor(const Cursor: string); virtual; abstract;
@@ -197,6 +201,11 @@ end;
 
 procedure TPixieContainer.AddLinkArea(const Href: string;
   const R: TPixiePosition);
+begin
+end;
+
+procedure TPixieContainer.AddLinkTarget(const Name: string;
+  X, Y: TPixiePixel);
 begin
 end;
 

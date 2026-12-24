@@ -34,6 +34,12 @@ type
     FAttrs: TPixieStringMap;
     FPseudoClasses: TPixieIntVector;
 
+    // Reports Name as a target of '#name' links at the top left corner of
+    // the element (its first line box when inline), if the canvas collects
+    // links and that corner is inside the clip (the page in the PDF export)
+    procedure AddLinkTarget(const Name: string; X, Y: TPixiePixel;
+      Clip: PPixiePosition; Ri: TObject);
+
   public
     procedure SelectAll(const Selector: TPixieCssSelector;
       Res: TPixieElementList); override;
@@ -1491,6 +1497,44 @@ begin
   HandleCounterProperties(AStyle);
 end;
 
+procedure TPixieHtmlTag.AddLinkTarget(const Name: string; X, Y: TPixiePixel;
+  Clip: PPixiePosition; Ri: TObject);
+var
+  RiObj: TPixieRenderItem;
+  Boxes: TPixiePositionVector;
+  Box: TPixiePosition;
+begin
+  if Name = '' then
+    Exit;
+  RiObj := TPixieRenderItem(Ri);
+  Box := RiObj.Pos;
+  if FCss.Display = displayInline then
+  begin
+    Boxes := TPixiePositionVector.Create;
+    try
+      RiObj.GetInlineBoxes(Boxes);
+      if Boxes.Count > 0 then
+      begin
+        Box := Boxes[0];
+        Box.SubMargins(RiObj.GetMargins);
+      end;
+    finally
+      Boxes.Free;
+    end;
+  end
+  else
+  begin
+    Box.AddMargins(RiObj.GetPaddings);
+    Box.AddMargins(RiObj.GetBorders);
+  end;
+  Box.X := Box.X + X;
+  Box.Y := Box.Y + Y;
+  // The target belongs to the page that shows its top
+  if (Clip <> nil) and ((Box.Y < Clip^.Y) or (Box.Y >= Clip^.Bottom)) then
+    Exit;
+  TPixieDocument(FDoc).Container.AddLinkTarget(Name, Box.X, Box.Y);
+end;
+
 // Draw (stub for Phase 4 — full implementation in Phase 5)
 
 procedure TPixieHtmlTag.Draw(Hdc: PtrUInt; X, Y: TPixiePixel;
@@ -1507,6 +1551,9 @@ begin
   Pos := RiObj.Pos;
   Pos.X := Pos.X + X;
   Pos.Y := Pos.Y + Y;
+
+  if (FId >= 0) and TPixieDocument(FDoc).Container.CollectsLinks then
+    AddLinkTarget(GetAttr('id'), X, Y, Clip, RiObj);
 
   DrawBackground(Hdc, X, Y, Clip, Ri);
 

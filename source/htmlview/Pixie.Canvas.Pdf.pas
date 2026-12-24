@@ -83,6 +83,14 @@ type
 
   TPixiePdfLinkInfoList = TObjectList<TPixiePdfLinkInfo>;
 
+  // Where a '#name' link goes: a page and a point on it, in PDF points
+  TPixiePdfLinkTarget = record
+    Page: TPixiePdfObject;
+    X, Y: Single;
+  end;
+
+  TPixiePdfLinkTargetMap = TDictionary<string, TPixiePdfLinkTarget>;
+
   { TPixiePdfImageInfo }
 
   TPixiePdfImageInfo = class
@@ -126,6 +134,7 @@ type
     FOpacityTop: Integer;
     FFontEmbedding: TPixiePdfFontEmbedding;
     FLinks: TPixiePdfLinkInfoList;
+    FLinkTargets: TPixiePdfLinkTargetMap;
     FCreateLinks: Boolean;
 
     procedure Emit(const S: AnsiString);
@@ -255,6 +264,7 @@ type
     function CollectsLinks: Boolean; override;
     procedure AddLinkArea(const Url: string;
       const R: TPixiePosition); override;
+    procedure AddLinkTarget(const Name: string; X, Y: Single); override;
 
     // Off-screen + image export — not meaningful for the PDF canvas
     // (PDF is itself a destination format). Stubs satisfy the abstract
@@ -339,11 +349,13 @@ begin
   FOpacityTop := -1;
   FFontEmbedding := pfeSubset;
   FLinks := TPixiePdfLinkInfoList.Create(True);
+  FLinkTargets := TPixiePdfLinkTargetMap.Create;
   FCreateLinks := True;
 end;
 
 destructor TPixiePdfCanvas.Destroy;
 begin
+  FLinkTargets.Free;
   FLinks.Free;
   FAllPages.Free;
   FContentStream.Free;
@@ -1209,13 +1221,18 @@ begin
   Result := Result + ')';
 end;
 
-// Link annotations, listed in /Annots of their pages
+// Link annotations, listed in /Annots of their pages. A '#name' link goes
+// to the element with that id or name; '#' and '#top' without such an
+// element go to the start of the document, as in browsers; a link to a
+// missing target is not written.
 procedure TPixiePdfCanvas.FinalizeLinks;
 var
   I, J: Integer;
   Link: TPixiePdfLinkInfo;
   Annot: TPixiePdfObject;
-  Annots: AnsiString;
+  Annots, Dest: AnsiString;
+  Name: string;
+  Target: TPixiePdfLinkTarget;
 begin
   for I := 0 to FAllPages.Count - 1 do
   begin
@@ -1223,15 +1240,30 @@ begin
     for J := 0 to FLinks.Count - 1 do
     begin
       Link := FLinks[J];
-      if (Link.Page <> FAllPages[I]) or (Link.Url[1] = '#') then
+      if Link.Page <> FAllPages[I] then
         Continue;
+      Dest := '';
+      if Link.Url[1] = '#' then
+      begin
+        Name := Copy(Link.Url, 2, MaxInt);
+        if FLinkTargets.TryGetValue(Name, Target) then
+          Dest := '[' + PdfRef(Target.Page.Id) + ' /XYZ ' +
+            PdfFloat(Target.X) + ' ' + PdfFloat(Target.Y) + ' null]'
+        else if (Name = '') or (LowerCase(Name) = 'top') then
+          Dest := '[' + PdfRef(FAllPages[0].Id) + ' /Fit]'
+        else
+          Continue;
+      end;
       Annot := FWriter.AllocObject;
       Annot.AddEntry('Type', '/Annot');
       Annot.AddEntry('Subtype', '/Link');
       Annot.AddEntry('Rect', PdfRect(Link.X1, Link.Y1, Link.X2, Link.Y2));
       Annot.AddEntry('Border', '[0 0 0]');
-      Annot.AddEntry('A', '<< /S /URI /URI ' + PdfUriString(Link.Url) +
-        ' >>');
+      if Dest <> '' then
+        Annot.AddEntry('Dest', Dest)
+      else
+        Annot.AddEntry('A', '<< /S /URI /URI ' + PdfUriString(Link.Url) +
+          ' >>');
       Annots := Annots + PdfRef(Annot.Id) + ' ';
     end;
     if Annots <> '' then
@@ -2494,6 +2526,19 @@ begin
   Link.X2 := PxToPt(R.X + R.Width);
   Link.Y2 := PxToY(R.Y);
   FLinks.Add(Link);
+end;
+
+procedure TPixiePdfCanvas.AddLinkTarget(const Name: string; X, Y: Single);
+var
+  Target: TPixiePdfLinkTarget;
+begin
+  // The first element with the name wins, as in browsers
+  if not CollectsLinks or (Name = '') or FLinkTargets.ContainsKey(Name) then
+    Exit;
+  Target.Page := FCurrentPage;
+  Target.X := PxToPt(X);
+  Target.Y := PxToY(Y);
+  FLinkTargets.Add(Name, Target);
 end;
 
 function TPixiePdfCanvas.SupportsTransform: Boolean;
