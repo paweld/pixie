@@ -865,7 +865,9 @@ var
   FullData: TBytes;
   Subset: Boolean;
 begin
-  if Face.TtFont = nil then Exit;
+  // A font is also created for text that is measured but never drawn; it
+  // has no glyphs and no page refers to it, so it is not written at all
+  if (Face.TtFont = nil) or (Face.UsedGlyphs.Count = 0) then Exit;
   if FFontEmbedding = pfeNone then
   begin
     BuildSimpleFontObjects(Face);
