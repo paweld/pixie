@@ -143,6 +143,39 @@ begin
   end;
 end;
 
+// Bottom of the lowest border box with content, walking the render tree
+// like CollectBreakCandidates. A container it walks into counts only by
+// its children, so the bottom margins of the last blocks, of the body and
+// of the root are not content: below this line a page would be empty.
+function ContentBottom(Ri: TPixieRenderItem; Depth: Integer;
+  OffsetY: Single): Single;
+var
+  I: Integer;
+  Children: TPixieRenderItemList;
+  Child: TPixieRenderItem;
+  HasDecoration: Boolean;
+  B: Single;
+begin
+  Result := 0;
+  Children := Ri.GetChildren;
+  for I := 0 to Children.Count - 1 do
+  begin
+    Child := Children[I];
+    if Child.GetSkip then Continue;
+    HasDecoration := (Child.BorderTop > 0) or (Child.BorderBottom > 0) or
+                     (Child.PaddingTop > 0) or (Child.PaddingBottom > 0);
+    if (Depth < MaxBreakDepth) and (Child.GetChildren.Count > 0) and
+       not HasDecoration then
+      B := ContentBottom(Child, Depth + 1, OffsetY + Child.Pos.Y)
+    else if Child.Pos.Height > 0 then
+      B := OffsetY + Child.Bottom - Child.MarginBottom
+    else
+      B := 0;
+    if B > Result then
+      Result := B;
+  end;
+end;
+
 procedure SortFloatList(List: TPixiePageBreakList);
 var
   I, J: Integer;
@@ -261,7 +294,7 @@ var
   PageW, PageH: Single;
   ContentWidthPt, ContentHeightPt: Single;
   ContentWidthPx, ContentHeightPx: Single;
-  TotalHeightPx: Single;
+  TotalHeightPx, ContentEndPx: Single;
   PageIdx: Integer;
   ClipPos: TPixiePosition;
   ClipRadius: TPixieBorderRadiuses;
@@ -391,16 +424,27 @@ begin
           Bottoms := TPixiePageBreakList.Create;
           PageStarts := TPixiePageBreakList.Create;
           try
-            if TotalHeightPx > ContentHeightPx then
+            // Pages are needed only down to the last content: below it
+            // there are only bottom margins, and a page that starts there
+            // would be empty
+            RootRi := TPixieRenderItem(Doc.RootRender);
+            ContentEndPx := TotalHeightPx;
+            if RootRi <> nil then
+            begin
+              ContentEndPx := ContentBottom(RootRi, 0, 0);
+              if (ContentEndPx <= 0) or (ContentEndPx > TotalHeightPx) then
+                ContentEndPx := TotalHeightPx;
+            end;
+
+            if ContentEndPx > ContentHeightPx then
             begin
               // Walk render tree to find safe break points
-              RootRi := TPixieRenderItem(Doc.RootRender);
               if RootRi <> nil then
                 CollectBreakCandidates(RootRi, Bottoms, 0, 0);
 
               SortFloatList(Bottoms);
               ComputePageBreaks(Bottoms, ContentHeightPx,
-                TotalHeightPx, PageStarts);
+                ContentEndPx, PageStarts);
             end
             else
               PageStarts.Add(0);
