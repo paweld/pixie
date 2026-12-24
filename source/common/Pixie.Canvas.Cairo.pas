@@ -134,6 +134,9 @@ type
     function CreateFont(const Descr: TPixieFontDescription;
       out Metrics: TPixieFontMetrics): TPixieFontHandle; override;
     procedure DoDeleteFont(Handle: TPixieFontHandle); override;
+    function InstallFontFromMemory(Data: Pointer; Size: Integer;
+      out Handle: PtrUInt): Boolean; override;
+    procedure UninstallFont(Handle: PtrUInt); override;
     function DoMeasureText(const Text: string;
       Handle: TPixieFontHandle): TPixiePixel; override;
     procedure DrawText(const Text: string; Handle: TPixieFontHandle;
@@ -224,6 +227,78 @@ uses
 
 var
   GCheckFontContext: PPangoContext;
+
+// @font-face fonts are added to fontconfig as application fonts, which Pango
+// sees through its font map. Fontconfig only reads font files, so each font is
+// written to a temporary file. Fontconfig and the font map are per process,
+// so the list is shared by all canvases.
+type
+  TFcConfigAppFontAddFile = function(Config: Pointer;
+    FileName: PAnsiChar): Integer; cdecl;
+  TFcConfigAppFontClear = procedure(Config: Pointer); cdecl;
+  TPangoFcFontMapConfigChanged = procedure(FontMap: Pointer); cdecl;
+
+var
+  GFcLoaded: Boolean;
+  GFcLib, GPangoFt2Lib: TLibHandle;
+  GFcConfigAppFontAddFile: TFcConfigAppFontAddFile;
+  GFcConfigAppFontClear: TFcConfigAppFontClear;
+  GPangoFcFontMapConfigChanged: TPangoFcFontMapConfigChanged;
+  GMemFonts: TStringList; // temporary file names, Objects = handle
+  GMemFontNext: PtrUInt;
+
+function LoadFontconfig: Boolean;
+begin
+  if not GFcLoaded then
+  begin
+    GFcLoaded := True;
+    GFcLib := LoadLibrary('libfontconfig.so.1');
+    if GFcLib <> NilHandle then
+    begin
+      @GFcConfigAppFontAddFile :=
+        GetProcedureAddress(GFcLib, 'FcConfigAppFontAddFile');
+      @GFcConfigAppFontClear :=
+        GetProcedureAddress(GFcLib, 'FcConfigAppFontClear');
+    end;
+    GPangoFt2Lib := LoadLibrary('libpangoft2-1.0.so.0');
+    if GPangoFt2Lib <> NilHandle then
+      @GPangoFcFontMapConfigChanged := GetProcedureAddress(
+        GPangoFt2Lib, 'pango_fc_font_map_config_changed');
+  end;
+  Result := Assigned(GFcConfigAppFontAddFile) and
+    Assigned(GFcConfigAppFontClear);
+end;
+
+function MemFontDir: string;
+begin
+  Result := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'pixie-fonts-' + IntToStr(GetProcessID) + PathDelim;
+end;
+
+// Makes the Pango font map reload the fontconfig fonts
+procedure MemFontsChanged;
+begin
+  if Assigned(GPangoFcFontMapConfigChanged) then
+    GPangoFcFontMapConfigChanged(pango_cairo_font_map_get_default);
+end;
+
+procedure FreeMemFonts;
+var
+  I: Integer;
+begin
+  if GMemFonts <> nil then
+  begin
+    for I := 0 to GMemFonts.Count - 1 do
+      DeleteFile(GMemFonts[I]);
+    if GMemFonts.Count > 0 then
+      RemoveDir(MemFontDir);
+    FreeAndNil(GMemFonts);
+  end;
+  if GPangoFt2Lib <> NilHandle then
+    UnloadLibrary(GPangoFt2Lib);
+  if GFcLib <> NilHandle then
+    UnloadLibrary(GFcLib);
+end;
 
 function CheckCairoFont(const Name: string): Boolean;
 var
@@ -1096,6 +1171,60 @@ procedure TPixieCairoCanvas.DoDeleteFont(Handle: TPixieFontHandle);
 begin
   if Handle <> 0 then
     TPixieCairoFont(Handle).Free;
+end;
+
+function TPixieCairoCanvas.InstallFontFromMemory(Data: Pointer; Size: Integer;
+  out Handle: PtrUInt): Boolean;
+var
+  FileName: string;
+  Stream: TFileStream;
+begin
+  Result := False;
+  Handle := 0;
+  if (Data = nil) or (Size <= 0) or not LoadFontconfig then Exit;
+  if not ForceDirectories(MemFontDir) then Exit;
+  Inc(GMemFontNext);
+  FileName := MemFontDir + 'font' + IntToStr(GMemFontNext) + '.ttf';
+  try
+    Stream := TFileStream.Create(FileName, fmCreate);
+    try
+      Stream.WriteBuffer(Data^, Size);
+    finally
+      Stream.Free;
+    end;
+  except
+    DeleteFile(FileName);
+    Exit;
+  end;
+  if GFcConfigAppFontAddFile(nil, PAnsiChar(AnsiString(FileName))) = 0 then
+  begin
+    DeleteFile(FileName);
+    Exit;
+  end;
+  if GMemFonts = nil then
+    GMemFonts := TStringList.Create;
+  GMemFonts.AddObject(FileName, TObject(GMemFontNext));
+  MemFontsChanged;
+  Handle := GMemFontNext;
+  Result := True;
+end;
+
+procedure TPixieCairoCanvas.UninstallFont(Handle: PtrUInt);
+var
+  I: Integer;
+begin
+  if (GMemFonts = nil) or not LoadFontconfig then Exit;
+  I := GMemFonts.IndexOfObject(TObject(Handle));
+  if I < 0 then Exit;
+  DeleteFile(GMemFonts[I]);
+  GMemFonts.Delete(I);
+  // Fontconfig cannot remove a single application font: add the rest again
+  GFcConfigAppFontClear(nil);
+  for I := 0 to GMemFonts.Count - 1 do
+    GFcConfigAppFontAddFile(nil, PAnsiChar(AnsiString(GMemFonts[I])));
+  if GMemFonts.Count = 0 then
+    RemoveDir(MemFontDir);
+  MemFontsChanged;
 end;
 
 function TPixieCairoCanvas.DoMeasureText(const Text: string;
@@ -2054,5 +2183,7 @@ begin
   WriteBmpStream(Stream, Pixels, W, H, Stride);
 end;
 
+finalization
+  FreeMemFonts;
 
 end.
