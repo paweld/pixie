@@ -59,6 +59,20 @@ type
 
   TPixiePdfFontFaceList = TObjectList<TPixiePdfFontFace>;
 
+  { TPixiePdfInstalledFont }
+
+  // A font installed from memory (@font-face, InstallFontFromMemory). It is
+  // kept until the canvas is destroyed, also after UninstallFont, because
+  // font infos and faces of the document may still refer to it.
+  TPixiePdfInstalledFont = class
+    TtFont: TPixieTrueTypeFont;
+    Family: string;   // family name read from the font (as the container)
+    Active: Boolean;  // False after UninstallFont
+    destructor Destroy; override;
+  end;
+
+  TPixiePdfInstalledFontList = TObjectList<TPixiePdfInstalledFont>;
+
   { TPixiePdfFontInfo }
 
   TPixiePdfFontInfo = class
@@ -118,6 +132,7 @@ type
     FFontCache: TPixieTrueTypeFontCache;
     FFonts: TPixiePdfFontInfoList;
     FFaces: TPixiePdfFontFaceList;
+    FInstalledFonts: TPixiePdfInstalledFontList;
     FImages: TPixiePdfImageInfoList;
     FContentStream: TMemoryStream;
     FFontCounter: Integer;
@@ -145,6 +160,8 @@ type
     procedure SetPdfColor(const C: TPixieWebColor; Fill: Boolean);
     procedure BuildRoundedRectPath(X, Y, W, H: Single;
       const R: TPixieBorderRadiuses);
+    function FindInstalledFont(const Family: string;
+      Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
     function FindOrCreateFont(const Family: string;
       Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
     function AllocFontName: AnsiString;
@@ -221,6 +238,12 @@ type
       Color: TPixieWebColor; X, Y, W, H: Single); override;
     function PtToPx(Pt: Single): TPixiePixel; override;
 
+    // @font-face: the font is parsed from memory and used, measured and
+    // embedded like a font found on the system
+    function InstallFontFromMemory(Data: Pointer; Size: Integer;
+      out Handle: PtrUInt): Boolean; override;
+    procedure UninstallFont(Handle: PtrUInt); override;
+
     function LoadImage(const Path: string): TPixieImageHandle; override;
     function LoadImageFromPixels(Width, Height: Integer;
       Pixels: Pointer; Pitch: Integer): TPixieImageHandle; override;
@@ -286,7 +309,7 @@ type
 implementation
 
 uses
-  Pixie.Utf8, Pixie.SvgToPdf
+  Pixie.Utf8, Pixie.SvgToPdf, Pixie.FontFace
   {$IFDEF FPC}
   , FPImage, FPReadPNG, FPReadBMP, FPReadGIF, FPReadJPEG
   {$ENDIF}
@@ -318,6 +341,16 @@ begin
   inherited;
 end;
 
+// ---------------------------------------------------------------------------
+// TPixiePdfInstalledFont
+// ---------------------------------------------------------------------------
+
+destructor TPixiePdfInstalledFont.Destroy;
+begin
+  TtFont.Free;
+  inherited;
+end;
+
 // Resource name of a code page of a not embedded font
 function FacePageName(Face: TPixiePdfFontFace; Page: Integer): AnsiString;
 begin
@@ -339,6 +372,7 @@ begin
   FFontCache := AFontCache;
   FFonts := TPixiePdfFontInfoList.Create(True);
   FFaces := TPixiePdfFontFaceList.Create(True);
+  FInstalledFonts := TPixiePdfInstalledFontList.Create(True);
   FImages := TPixiePdfImageInfoList.Create(True);
   FAllPages := TPixiePdfObjectRefList.Create;
   FContentStream := TMemoryStream.Create;
@@ -362,6 +396,8 @@ begin
   FImages.Free;
   FFonts.Free;
   FFaces.Free;
+  // After the infos and faces, which refer to the installed fonts
+  FInstalledFonts.Free;
   inherited;
 end;
 
@@ -524,11 +560,47 @@ end;
 // Font management
 // ---------------------------------------------------------------------------
 
+// Best installed (@font-face) font of the family: the nearest weight, an
+// italic font only for italic text and the other way round if there is one
+function TPixiePdfCanvas.FindInstalledFont(const Family: string;
+  Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
+var
+  I, Distance, Best: Integer;
+  Entry: TPixiePdfInstalledFont;
+  FontItalic: Boolean;
+begin
+  Result := nil;
+  Best := MaxInt;
+  for I := 0 to FInstalledFonts.Count - 1 do
+  begin
+    Entry := FInstalledFonts[I];
+    if not Entry.Active then Continue;
+    if not SameText(Entry.Family, Family) and
+       not SameText(Entry.TtFont.FamilyName, Family) then Continue;
+    FontItalic := ((Entry.TtFont.FsSelection and 1) <> 0) or
+      (Entry.TtFont.ItalicAngle <> 0);
+    Distance := Abs(Integer(Entry.TtFont.WeightClass) - Weight);
+    if FontItalic <> Italic then
+      Inc(Distance, 1000);
+    if Distance < Best then
+    begin
+      Result := Entry.TtFont;
+      Best := Distance;
+    end;
+  end;
+end;
+
 function TPixiePdfCanvas.FindOrCreateFont(const Family: string;
   Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
 var
   Key, FilePath: string;
 begin
+  // Fonts of the document (@font-face) come before the system fonts and
+  // the fonts put in the font cache, as in a browser
+  Result := FindInstalledFont(Family, Weight, Italic);
+  if Result <> nil then
+    Exit;
+
   Key := LowerCase(Family) + ':' + IntToStr(Weight) + ':' +
     IntToStr(Ord(Italic));
 
@@ -1763,6 +1835,49 @@ end;
 // ---------------------------------------------------------------------------
 // Font creation and text
 // ---------------------------------------------------------------------------
+
+function TPixiePdfCanvas.InstallFontFromMemory(Data: Pointer; Size: Integer;
+  out Handle: PtrUInt): Boolean;
+var
+  Stream: TMemoryStream;
+  TtFont: TPixieTrueTypeFont;
+  Entry: TPixiePdfInstalledFont;
+begin
+  Result := False;
+  Handle := 0;
+  if (Data = nil) or (Size <= 0) then Exit;
+
+  TtFont := TPixieTrueTypeFont.Create;
+  Stream := TMemoryStream.Create;
+  try
+    Stream.WriteBuffer(Data^, Size);
+    if not TtFont.LoadFromStream(Stream) then
+    begin
+      TtFont.Free;
+      Exit;
+    end;
+  finally
+    Stream.Free;
+  end;
+
+  Entry := TPixiePdfInstalledFont.Create;
+  Entry.TtFont := TtFont;
+  // The container substitutes the CSS family with this name
+  Entry.Family := PixieGetTtfFamilyName(Data, Size);
+  if Entry.Family = '' then
+    Entry.Family := TtFont.FamilyName;
+  Entry.Active := True;
+  FInstalledFonts.Add(Entry);
+  Handle := PtrUInt(FInstalledFonts.Count); // 1-based index
+  Result := True;
+end;
+
+procedure TPixiePdfCanvas.UninstallFont(Handle: PtrUInt);
+begin
+  // Only hidden from new fonts: the font object stays until Destroy
+  if (Handle >= 1) and (Handle <= PtrUInt(FInstalledFonts.Count)) then
+    FInstalledFonts[Integer(Handle) - 1].Active := False;
+end;
 
 function CheckPdfFont(const Name: string): Boolean;
 begin
