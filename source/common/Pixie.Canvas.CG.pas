@@ -122,6 +122,9 @@ type
       Handle: TPixieFontHandle; const Metrics: TPixieFontMetrics;
       Color: TPixieWebColor; Width: Single; X, BaselineY: Single); override;
     function PtToPx(Pt: Single): TPixiePixel; override;
+    function InstallFontFromMemory(Data: Pointer; Size: Integer;
+      out Handle: PtrUInt): Boolean; override;
+    procedure UninstallFont(Handle: PtrUInt); override;
 
     function LoadImage(const Path: string): TPixieImageHandle; override;
     function LoadImageFromPixels(Width, Height: Integer;
@@ -198,16 +201,115 @@ implementation
 uses
   {$IFDEF LCL}CocoaGDIObjects,{$ENDIF}
   FPImage, FPWritePNG,
+  Pixie.FontFace,
   Pixie.SvgRenderer.Canvas;
 
 const
   kCGTextStroke = 1;
+
+// ---------------------------------------------------------------------------
+// Fonts loaded from memory (@font-face)
+// ---------------------------------------------------------------------------
+// The container names an @font-face font with PixieGetTtfFamilyName (name
+// ID 1 of the font) and then asks CreateFont for that family. Core Text may
+// report another family name (the typographic one, ID 16), so the fonts are
+// kept in a list of their own under that same name instead of being
+// registered with CTFontManager. Like the fonts of the Cairo canvas, the list
+// is shared by all canvases; a handle is the index in the list + 1.
+
+type
+  TPixieCGMemFont = class
+    Family: string;
+    Weight: Integer;
+    Italic: Boolean;
+    Font: CGFontRef;
+    destructor Destroy; override;
+  end;
+
+var
+  GMemFonts: TList = nil; // of TPixieCGMemFont; nil items were uninstalled
+
+destructor TPixieCGMemFont.Destroy;
+begin
+  // Core Text fonts made from Font keep their own reference to it
+  if Font <> nil then
+    CGFontRelease(Font);
+  inherited;
+end;
+
+// Reads usWeightClass and the italic bit of fsSelection from the OS/2 table
+procedure ReadTtfStyle(Data: PByte; Size: Integer; out Weight: Integer;
+  out Italic: Boolean);
+var
+  I, NumTables: Integer;
+  Rec: PByte;
+  Off: Int64;
+begin
+  Weight := 400;
+  Italic := False;
+  if Size < 12 then Exit;
+  NumTables := (Data[4] shl 8) or Data[5];
+  for I := 0 to NumTables - 1 do
+  begin
+    if 12 + (I + 1) * 16 > Size then Exit;
+    Rec := Data + 12 + I * 16;
+    if (Rec[0] = Ord('O')) and (Rec[1] = Ord('S')) and
+       (Rec[2] = Ord('/')) and (Rec[3] = Ord('2')) then
+    begin
+      Off := (Int64(Rec[8]) shl 24) or (Rec[9] shl 16) or
+             (Rec[10] shl 8) or Rec[11];
+      if Off + 64 > Size then Exit;
+      Weight := (Data[Off + 4] shl 8) or Data[Off + 5];
+      if (Weight < 1) or (Weight > 1000) then
+        Weight := 400;
+      Italic := (Data[Off + 63] and 1) <> 0; // fsSelection bit 0
+      Exit;
+    end;
+  end;
+end;
+
+// The loaded font of Family nearest to Weight and Italic, or nil
+function FindMemFont(const Family: string; Weight: Integer;
+  Italic: Boolean): TPixieCGMemFont;
+var
+  I, Dist, BestDist: Integer;
+  F: TPixieCGMemFont;
+begin
+  Result := nil;
+  if (GMemFonts = nil) or (Family = '') then Exit;
+  BestDist := MaxInt;
+  for I := 0 to GMemFonts.Count - 1 do
+  begin
+    F := TPixieCGMemFont(GMemFonts[I]);
+    if (F = nil) or not SameText(F.Family, Family) then Continue;
+    Dist := Abs(F.Weight - Weight);
+    if F.Italic <> Italic then
+      Inc(Dist, 1000);
+    if Dist < BestDist then
+    begin
+      BestDist := Dist;
+      Result := F;
+    end;
+  end;
+end;
+
+procedure FreeMemFonts;
+var
+  I: Integer;
+begin
+  if GMemFonts = nil then Exit;
+  for I := 0 to GMemFonts.Count - 1 do
+    TObject(GMemFonts[I]).Free;
+  FreeAndNil(GMemFonts);
+end;
 
 function CheckCGFont(const Name: string): Boolean;
 var
   CFName: CFStringRef;
   Font: CTFontRef;
 begin
+  if FindMemFont(Name, 400, False) <> nil then
+    Exit(True);
   CFName := CFStringCreateWithCString(nil,
     PAnsiChar(Name), kCFStringEncodingUTF8);
   Font := CTFontCreateWithName(CFName, 12, nil);
@@ -975,6 +1077,7 @@ var
   TraitValue, TraitMask: CTFontSymbolicTraits;
   Ascent, Descent, Leading: CGFloat;
   ResolvedFamily: string;
+  MemFont: TPixieCGMemFont;
 begin
   Result := 0;
   Info := TPixieCGFont.Create;
@@ -982,43 +1085,53 @@ begin
 
   // Resolve CSS font-family list
   ResolvedFamily := PixieResolveFontFamily(Descr.Family, CheckCGFont);
-  if ResolvedFamily <> '' then
-    CFName := CFStringCreateWithCString(nil,
-      PAnsiChar(ResolvedFamily), kCFStringEncodingUTF8)
+  // A font loaded from memory (@font-face): the face nearest to the weight
+  // and style asked for, without synthetic bold or italic (as in the PDF)
+  MemFont := FindMemFont(ResolvedFamily, Descr.Weight,
+    Descr.Style = fstItalic);
+  if MemFont <> nil then
+    BaseFont := CTFontCreateWithGraphicsFont(MemFont.Font, Descr.Size,
+      nil, nil)
   else
-    CFName := CFStringCreateWithCString(nil,
-      'Helvetica', kCFStringEncodingUTF8);
-
-  BaseFont := CTFontCreateWithName(CFName, Descr.Size, nil);
-  CFRelease(CFName);
-
-  // Apply bold/italic traits if needed
-  TraitValue := 0;
-  TraitMask := 0;
-
-  if Descr.Weight >= 700 then
   begin
-    TraitValue := TraitValue or kCTFontTraitBold;
-    TraitMask := TraitMask or kCTFontTraitBold;
-  end;
+    if ResolvedFamily <> '' then
+      CFName := CFStringCreateWithCString(nil,
+        PAnsiChar(ResolvedFamily), kCFStringEncodingUTF8)
+    else
+      CFName := CFStringCreateWithCString(nil,
+        'Helvetica', kCFStringEncodingUTF8);
 
-  if Descr.Style = fstItalic then
-  begin
-    TraitValue := TraitValue or kCTFontTraitItalic;
-    TraitMask := TraitMask or kCTFontTraitItalic;
-  end;
+    BaseFont := CTFontCreateWithName(CFName, Descr.Size, nil);
+    CFRelease(CFName);
 
-  if (TraitMask <> 0) and (BaseFont <> nil) then
-  begin
-    StyledFont := CTFontCreateCopyWithSymbolicTraits(
-      BaseFont, 0, nil, TraitValue, TraitMask);
-    if StyledFont <> nil then
+    // Apply bold/italic traits if needed
+    TraitValue := 0;
+    TraitMask := 0;
+
+    if Descr.Weight >= 700 then
     begin
-      CFRelease(BaseFont);
-      BaseFont := StyledFont;
+      TraitValue := TraitValue or kCTFontTraitBold;
+      TraitMask := TraitMask or kCTFontTraitBold;
     end;
-    // If CTFontCreateCopyWithSymbolicTraits returns nil (font doesn't
-    // have the requested trait), keep the base font.
+
+    if Descr.Style = fstItalic then
+    begin
+      TraitValue := TraitValue or kCTFontTraitItalic;
+      TraitMask := TraitMask or kCTFontTraitItalic;
+    end;
+
+    if (TraitMask <> 0) and (BaseFont <> nil) then
+    begin
+      StyledFont := CTFontCreateCopyWithSymbolicTraits(
+        BaseFont, 0, nil, TraitValue, TraitMask);
+      if StyledFont <> nil then
+      begin
+        CFRelease(BaseFont);
+        BaseFont := StyledFont;
+      end;
+      // If CTFontCreateCopyWithSymbolicTraits returns nil (font doesn't
+      // have the requested trait), keep the base font.
+    end;
   end;
 
   Info.Font := BaseFont;
@@ -1375,6 +1488,49 @@ begin
   finally
     CFRelease(CFText);
   end;
+end;
+
+function TPixieCGCanvas.InstallFontFromMemory(Data: Pointer; Size: Integer;
+  out Handle: PtrUInt): Boolean;
+var
+  CFData: CFDataRef;
+  Provider: CGDataProviderRef;
+  Font: CGFontRef;
+  Family: string;
+  Entry: TPixieCGMemFont;
+begin
+  Result := False;
+  Handle := 0;
+  if (Data = nil) or (Size <= 0) then Exit;
+  Family := PixieGetTtfFamilyName(Data, Size);
+  if Family = '' then Exit;
+  // CFDataCreate copies the bytes: the caller may free Data afterwards
+  CFData := CFDataCreate(nil, Data, Size);
+  if CFData = nil then Exit;
+  Provider := CGDataProviderCreateWithCFData(CFData);
+  CFRelease(CFData);
+  if Provider = nil then Exit;
+  Font := CGFontCreateWithDataProvider(Provider);
+  CGDataProviderRelease(Provider);
+  if Font = nil then Exit;
+  Entry := TPixieCGMemFont.Create;
+  Entry.Family := Family;
+  Entry.Font := Font;
+  ReadTtfStyle(Data, Size, Entry.Weight, Entry.Italic);
+  if GMemFonts = nil then
+    GMemFonts := TList.Create;
+  GMemFonts.Add(Entry);
+  Handle := GMemFonts.Count;
+  Result := True;
+end;
+
+procedure TPixieCGCanvas.UninstallFont(Handle: PtrUInt);
+begin
+  if (GMemFonts = nil) or (Handle < 1) or
+     (Handle > PtrUInt(GMemFonts.Count)) then
+    Exit;
+  TObject(GMemFonts[Handle - 1]).Free;
+  GMemFonts[Handle - 1] := nil;
 end;
 
 function TPixieCGCanvas.PtToPx(Pt: Single): TPixiePixel;
@@ -2202,5 +2358,7 @@ begin
     FOffscreenWidth * 4);
 end;
 
+finalization
+  FreeMemFonts;
 
 end.
