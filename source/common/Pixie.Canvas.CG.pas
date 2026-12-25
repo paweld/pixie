@@ -24,6 +24,9 @@ type
     Metrics: TPixieFontMetrics;
     DecorationLine: Integer;
     SmallCaps: Boolean;
+    // Bold asked for but the face is much lighter: width of the stroke
+    // drawn around the glyphs (synthetic bold, as browsers do), else 0
+    BoldStroke: Single;
     destructor Destroy; override;
   end;
 
@@ -72,6 +75,8 @@ type
       X1, Y1, X2, Y2: Single);
     function FillSnappedSide(const Border: TPixieBorder;
       X1, Y1, X2, Y2: CGFloat): Boolean;
+    procedure SetSyntheticBold(Info: TPixieCGFont;
+      const Color: TPixieWebColor);
     function LoadSvgFile(const Path: string): TPixieImageHandle;
   public
     constructor Create;
@@ -301,6 +306,19 @@ begin
   for I := 0 to GMemFonts.Count - 1 do
     TObject(GMemFonts[I]).Free;
   FreeAndNil(GMemFonts);
+end;
+
+// Width of the synthetic bold stroke, as in Chrome (Skia): 1/24 of the
+// font size up to 9px, 1/32 from 36px, in between linearly. The stroke is
+// centred on the outline, so each side grows by half of it.
+function SyntheticBoldWidth(Size: Single): Single;
+begin
+  if Size <= 9 then
+    Result := Size / 24
+  else if Size >= 36 then
+    Result := Size / 32
+  else
+    Result := Size * (1 / 24 + (Size - 9) / (36 - 9) * (1 / 32 - 1 / 24));
 end;
 
 function CheckCGFont(const Name: string): Boolean;
@@ -1090,8 +1108,14 @@ begin
   MemFont := FindMemFont(ResolvedFamily, Descr.Weight,
     Descr.Style = fstItalic);
   if MemFont <> nil then
+  begin
     BaseFont := CTFontCreateWithGraphicsFont(MemFont.Font, Descr.Size,
-      nil, nil)
+      nil, nil);
+    // Synthetic bold when the weight asked for is more than 200 above the
+    // weight of the face, as in Chrome and in the PDF
+    if Descr.Weight > MemFont.Weight + 200 then
+      Info.BoldStroke := SyntheticBoldWidth(Descr.Size);
+  end
   else
   begin
     if ResolvedFamily <> '' then
@@ -1132,6 +1156,11 @@ begin
       // If CTFontCreateCopyWithSymbolicTraits returns nil (font doesn't
       // have the requested trait), keep the base font.
     end;
+    // Bold asked for (700 and more, more than 200 above a regular face)
+    // and the family has no bold face: synthetic bold
+    if (Descr.Weight > 600) and (BaseFont <> nil) and
+       (CTFontGetSymbolicTraits(BaseFont) and kCTFontTraitBold = 0) then
+      Info.BoldStroke := SyntheticBoldWidth(Descr.Size);
   end;
 
   Info.Font := BaseFont;
@@ -1314,6 +1343,18 @@ begin
   end;
 end;
 
+// Synthetic bold: the glyphs are filled and stroked with the text colour.
+// Called inside CGContextSaveGState/RestoreGState, which undo it.
+procedure TPixieCGCanvas.SetSyntheticBold(Info: TPixieCGFont;
+  const Color: TPixieWebColor);
+begin
+  CGContextSetTextDrawingMode(FCG, kCGTextFillStroke);
+  CGContextSetRGBStrokeColor(FCG, Color.Red / 255.0, Color.Green / 255.0,
+    Color.Blue / 255.0, Color.Alpha / 255.0);
+  CGContextSetLineWidth(FCG, Info.BoldStroke);
+  CGContextSetLineJoin(FCG, kCGLineJoinRound);
+end;
+
 procedure TPixieCGCanvas.DrawText(const Text: string;
   Handle: TPixieFontHandle; Color: TPixieWebColor;
   X, Y, W, H: Single);
@@ -1354,6 +1395,8 @@ begin
           CGContextTranslateCTM(FCG, X, Y + Info.Metrics.Ascent);
           CGContextScaleCTM(FCG, 1, -1);
           CGContextSetTextPosition(FCG, 0, 0);
+          if Info.BoldStroke > 0 then
+            SetSyntheticBold(Info, Color);
           CTLineDraw(Line, FCG);
         finally
           CGContextRestoreGState(FCG);
@@ -1404,6 +1447,8 @@ begin
           CGContextTranslateCTM(FCG, X, Y + Info.Metrics.Ascent);
           CGContextScaleCTM(FCG, 1, -1);
           CGContextSetTextPosition(FCG, 0, 0);
+          if Info.BoldStroke > 0 then
+            SetSyntheticBold(Info, Color);
           CTLineDraw(Line, FCG);
         finally
           CGContextRestoreGState(FCG);
