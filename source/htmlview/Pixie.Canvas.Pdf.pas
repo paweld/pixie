@@ -134,6 +134,8 @@ type
     FPageHeight: Single;       // in points
     FFontCache: TPixieTrueTypeFontCache;
     FFonts: TPixiePdfFontInfoList;
+    // Font file lookups of this export: the font folders are read once
+    FFontFiles: TPixieFontFileIndex;
     FFaces: TPixiePdfFontFaceList;
     FInstalledFonts: TPixiePdfInstalledFontList;
     FImages: TPixiePdfImageInfoList;
@@ -376,6 +378,7 @@ begin
   FFonts := TPixiePdfFontInfoList.Create(True);
   FFaces := TPixiePdfFontFaceList.Create(True);
   FInstalledFonts := TPixiePdfInstalledFontList.Create(True);
+  FFontFiles := TPixieFontFileIndex.Create;
   FImages := TPixiePdfImageInfoList.Create(True);
   FAllPages := TPixiePdfObjectRefList.Create;
   FContentStream := TMemoryStream.Create;
@@ -401,6 +404,7 @@ begin
   FFaces.Free;
   // After the infos and faces, which refer to the installed fonts
   FInstalledFonts.Free;
+  FFontFiles.Free;
   inherited;
 end;
 
@@ -610,20 +614,20 @@ begin
   if FFontCache.TryGetValue(Key, Result) then
     Exit;
 
-  FilePath := PixieFindFontFile(Family, Weight, Italic);
+  FilePath := FFontFiles.Find(Family, Weight, Italic);
   if FilePath = '' then
   begin
     // Try default sans-serif
     {$IFDEF MSWINDOWS}
-    FilePath := PixieFindFontFile('Segoe UI', Weight, Italic);
+    FilePath := FFontFiles.Find('Segoe UI', Weight, Italic);
     if FilePath = '' then
-      FilePath := PixieFindFontFile('Arial', Weight, Italic);
+      FilePath := FFontFiles.Find('Arial', Weight, Italic);
     {$ENDIF}
     {$IFDEF LINUX}
-    FilePath := PixieFindFontFile('DejaVu Sans', Weight, Italic);
+    FilePath := FFontFiles.Find('DejaVu Sans', Weight, Italic);
     {$ENDIF}
     {$IFDEF DARWIN}
-    FilePath := PixieFindFontFile('Helvetica', Weight, Italic);
+    FilePath := FFontFiles.Find('Helvetica', Weight, Italic);
     {$ENDIF}
   end;
 

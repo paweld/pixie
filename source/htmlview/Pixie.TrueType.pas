@@ -116,6 +116,34 @@ type
 
   TPixieTrueTypeFontCache = TObjectDictionary<string, TPixieTrueTypeFont>;
 
+  TPixieFontFileEntry = record
+    Path: string;
+    Family: string; // lower case
+    Weight: Integer;
+    Italic: Boolean;
+  end;
+
+  // Font file lookups of one job, e.g. one PDF export. PixieFindFontFile
+  // reads every font file of the font folders on each call (Linux, macOS)
+  // or the font list of the registry (Windows); this class does that once,
+  // on the first lookup, and keeps every answer, also "not found", so a
+  // family is looked up only once. The answers are the same as those of
+  // PixieFindFontFile: same files, same order, same scoring. Fonts installed
+  // while the object lives are not seen: make a new one for the next job.
+  TPixieFontFileIndex = class
+  private
+    FResults: TDictionary<string, string>;
+    {$IF DEFINED(LINUX) OR DEFINED(DARWIN)}
+    FEntries: TArray<TPixieFontFileEntry>;
+    FScanned: Boolean;
+    {$ENDIF}
+  public
+    constructor Create;
+    destructor Destroy; override;
+    function Find(const Family: string; Weight: Integer;
+      Italic: Boolean): string;
+  end;
+
 // Find a font file on the current platform.
 // Weight: CSS weight (100..900), Italic: true for italic.
 // Returns empty string if not found.
@@ -1263,18 +1291,35 @@ end;
 {$ENDIF}
 
 {$IF DEFINED(LINUX) OR DEFINED(DARWIN)}
-function ScanFontDirs(const Family: string; Weight: Integer;
-  Italic: Boolean; const Dirs: array of string): string;
+function PixieFontDirs: TArray<string>;
+begin
+  {$IFDEF LINUX}
+  Result := TArray<string>.Create(
+    '/usr/share/fonts',
+    '/usr/local/share/fonts',
+    ExpandFileName('~/.local/share/fonts'));
+  {$ENDIF}
+  {$IFDEF DARWIN}
+  Result := TArray<string>.Create(
+    '/System/Library/Fonts',
+    '/System/Library/Fonts/Supplemental',
+    '/Library/Fonts',
+    ExpandFileName('~/Library/Fonts'));
+  {$ENDIF}
+end;
+
+// Reads the family, weight and italic flag of every font file in Dirs
+// (and their subfolders), in folder order
+function CollectFontFiles(const Dirs: array of string): TArray<TPixieFontFileEntry>;
 var
-  I: Integer;
-  Font: TPixieTrueTypeFont;
-  BestFile: string;
-  BestScore, Score: Integer;
+  I, Count: Integer;
+  Entries: TArray<TPixieFontFileEntry>;
 
   procedure ScanDir(const Dir: string);
   var
     SR: TSearchRec;
     FullPath, Ext: string;
+    Font: TPixieTrueTypeFont;
   begin
     if not DirectoryExists(Dir) then Exit;
 
@@ -1296,21 +1341,13 @@ var
         try
           if Font.LoadFromFile(FullPath) then
           begin
-            if LowerCase(Font.FamilyName) = LowerCase(Family) then
-            begin
-              Score := 1;
-              // Check weight
-              if Abs(Integer(Font.WeightClass) - Weight) < 100 then
-                Inc(Score, 10);
-              // Check italic
-              if Italic = ((Font.FsSelection and 1) <> 0) then
-                Inc(Score, 10);
-              if Score > BestScore then
-              begin
-                BestScore := Score;
-                BestFile := FullPath;
-              end;
-            end;
+            if Count = Length(Entries) then
+              SetLength(Entries, Count * 2 + 64);
+            Entries[Count].Path := FullPath;
+            Entries[Count].Family := LowerCase(Font.FamilyName);
+            Entries[Count].Weight := Font.WeightClass;
+            Entries[Count].Italic := (Font.FsSelection and 1) <> 0;
+            Inc(Count);
           end;
         finally
           Font.Free;
@@ -1320,16 +1357,82 @@ var
       FindClose(SR);
     end;
   end;
-begin
-  BestScore := 0;
-  BestFile := '';
 
+begin
+  Entries := nil;
+  Count := 0;
   for I := Low(Dirs) to High(Dirs) do
     ScanDir(Dirs[I]);
+  SetLength(Entries, Count);
+  Result := Entries;
+end;
 
-  Result := BestFile;
+// The best file of Family: the first with the highest score
+function BestFontFile(const Entries: TArray<TPixieFontFileEntry>;
+  const Family: string; Weight: Integer; Italic: Boolean): string;
+var
+  I, Score, BestScore: Integer;
+  LowFamily: string;
+begin
+  Result := '';
+  BestScore := 0;
+  LowFamily := LowerCase(Family);
+  for I := 0 to High(Entries) do
+    if Entries[I].Family = LowFamily then
+    begin
+      Score := 1;
+      // Check weight
+      if Abs(Entries[I].Weight - Weight) < 100 then
+        Inc(Score, 10);
+      // Check italic
+      if Italic = Entries[I].Italic then
+        Inc(Score, 10);
+      if Score > BestScore then
+      begin
+        BestScore := Score;
+        Result := Entries[I].Path;
+      end;
+    end;
 end;
 {$ENDIF}
+
+// ---------------------------------------------------------------------------
+// TPixieFontFileIndex
+// ---------------------------------------------------------------------------
+
+constructor TPixieFontFileIndex.Create;
+begin
+  inherited Create;
+  FResults := TDictionary<string, string>.Create;
+end;
+
+destructor TPixieFontFileIndex.Destroy;
+begin
+  FResults.Free;
+  inherited;
+end;
+
+function TPixieFontFileIndex.Find(const Family: string; Weight: Integer;
+  Italic: Boolean): string;
+var
+  Key: string;
+begin
+  Key := LowerCase(Family) + ':' + IntToStr(Weight) + ':' +
+    IntToStr(Ord(Italic));
+  if FResults.TryGetValue(Key, Result) then
+    Exit;
+  {$IF DEFINED(LINUX) OR DEFINED(DARWIN)}
+  if not FScanned then
+  begin
+    FEntries := CollectFontFiles(PixieFontDirs);
+    FScanned := True;
+  end;
+  Result := BestFontFile(FEntries, Family, Weight, Italic);
+  {$ELSE}
+  Result := PixieFindFontFile(Family, Weight, Italic);
+  {$ENDIF}
+  FResults.Add(Key, Result);
+end;
 
 function PixieFindFontFile(const Family: string;
   Weight: Integer; Italic: Boolean): string;
@@ -1337,20 +1440,9 @@ begin
   {$IFDEF MSWINDOWS}
   Result := PixieFindFontFileWindows(Family, Weight, Italic);
   {$ENDIF}
-  {$IFDEF LINUX}
-  Result := ScanFontDirs(Family, Weight, Italic, [
-    '/usr/share/fonts',
-    '/usr/local/share/fonts',
-    ExpandFileName('~/.local/share/fonts')
-  ]);
-  {$ENDIF}
-  {$IFDEF DARWIN}
-  Result := ScanFontDirs(Family, Weight, Italic, [
-    '/System/Library/Fonts',
-    '/System/Library/Fonts/Supplemental',
-    '/Library/Fonts',
-    ExpandFileName('~/Library/Fonts')
-  ]);
+  {$IF DEFINED(LINUX) OR DEFINED(DARWIN)}
+  Result := BestFontFile(CollectFontFiles(PixieFontDirs), Family, Weight,
+    Italic);
   {$ENDIF}
 end;
 
