@@ -82,6 +82,9 @@ type
     FontSize: TPixiePixel;
     DecorationLine: Integer;
     Metrics: TPixieFontMetrics;
+    // Bold asked for and the view of this platform emboldens the face (see
+    // PdfSyntheticBold): the text is filled and stroked (rendering mode 2)
+    SyntheticBold: Boolean;
   end;
 
   TPixiePdfFontInfoList = TObjectList<TPixiePdfFontInfo>;
@@ -1885,6 +1888,56 @@ begin
   Result := True;
 end;
 
+{$IF (DEFINED(LCLqt) OR DEFINED(LCLqt5) OR DEFINED(LCLqt6)) AND DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+// Monospaced face: 'i' as wide as 'M' (FreeType reads post.isFixedPitch;
+// the two agree for real fonts)
+function PdfIsMonospaced(TtFont: TPixieTrueTypeFont): Boolean;
+var
+  GI, GM: UInt16;
+begin
+  GI := TtFont.CharToGlyph(Ord('i'));
+  GM := TtFont.CharToGlyph(Ord('M'));
+  Result := (GI <> 0) and (GM <> 0) and
+    (TtFont.GetGlyphWidth(GI) = TtFont.GetGlyphWidth(GM));
+end;
+{$ENDIF}
+
+// Synthetic bold: True when the view of this program, on this platform,
+// emboldens the face, so that the PDF looks like the preview. Each view
+// leaves the decision to its text system, with different rules (Weight is
+// the CSS weight asked for, the face weight is usWeightClass):
+//   Qt on Linux (FreeType engine): Weight 700 or more (QFont::Bold), the
+//     face not bold (fsSelection bit 5), its weight below 700, not
+//     monospaced, smaller than 64 px;
+//   Windows (D2D, DirectWrite): face weight 550 or less, Weight above 550
+//     and more than 100 above the face (measured with DirectWrite);
+//   macOS (Core Graphics canvas): @font-face fonts when Weight is more than
+//     200 above the face, system fonts at more than 600 when the face is
+//     not bold, as TPixieCGCanvas does;
+//   GTK (cairo/Pango, fontconfig 90-synthetic.conf): Weight 700 or more
+//     (fontconfig bold) and face weight 500 or less (fontconfig medium).
+// The order is the one of TPixieControlBase, which picks the view canvas.
+function PdfSyntheticBold(Weight: Integer; TtFont: TPixieTrueTypeFont;
+  Size: Single; FromFontFace: Boolean): Boolean;
+var
+  Face: Integer;
+begin
+  Face := TtFont.WeightClass;
+  {$IF (DEFINED(LCLqt) OR DEFINED(LCLqt5) OR DEFINED(LCLqt6)) AND DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  Result := (Weight >= 700) and ((TtFont.FsSelection and $20) = 0) and
+    (Face < 700) and (Round(Size) < 64) and not PdfIsMonospaced(TtFont);
+  {$ELSEIF DEFINED(MSWINDOWS)}
+  Result := (Face <= 550) and (Weight > 550) and (Weight > Face + 100);
+  {$ELSEIF DEFINED(DARWIN)}
+  if FromFontFace then
+    Result := Weight > Face + 200
+  else
+    Result := (Weight > 600) and ((TtFont.FsSelection and $20) = 0);
+  {$ELSE}
+  Result := (Weight >= 700) and (Face <= 500);
+  {$ENDIF}
+end;
+
 function TPixiePdfCanvas.CreateFont(const Descr: TPixieFontDescription;
   out Metrics: TPixieFontMetrics): TPixieFontHandle;
 var
@@ -1894,6 +1947,7 @@ var
   Scale: Single;
   SpaceGlyph: UInt16;
   I: Integer;
+  Synthetic, FromFontFace: Boolean;
 begin
   FillChar(Metrics, SizeOf(Metrics), 0);
 
@@ -1907,6 +1961,17 @@ begin
     Exit;
   end;
 
+  // Synthetic bold where the view of this platform emboldens the face
+  FromFontFace := False;
+  for I := 0 to FInstalledFonts.Count - 1 do
+    if FInstalledFonts[I].TtFont = TtFont then
+    begin
+      FromFontFace := True;
+      Break;
+    end;
+  Synthetic := PdfSyntheticBold(Descr.Weight, TtFont, Descr.Size,
+    FromFontFace);
+
   // Reuse existing font info if same font and size (avoids duplicate
   // PDF font objects and ensures glyph registration is shared)
   for I := 0 to FFonts.Count - 1 do
@@ -1914,7 +1979,8 @@ begin
     Info := FFonts[I];
     if (Info.TtFont = TtFont) and
        (Abs(Info.FontSize - Descr.Size) < 0.01) and
-       (Info.DecorationLine = Descr.DecorationLine) then
+       (Info.DecorationLine = Descr.DecorationLine) and
+       (Info.SyntheticBold = Synthetic) then
     begin
       Metrics := Info.Metrics;
       Result := TPixieFontHandle(Info);
@@ -1927,6 +1993,7 @@ begin
   Info.FamilyName := Family;
   Info.FontSize := Descr.Size;
   Info.DecorationLine := Descr.DecorationLine;
+  Info.SyntheticBold := Synthetic;
   Info.Face := FindOrCreateFace(TtFont);
   FFonts.Add(Info);
 
@@ -2014,17 +2081,41 @@ procedure TPixiePdfCanvas.DrawText(const Text: string;
   procedure FlushRun(RunFont: TPixiePdfFontInfo; RunPage: Integer;
     const Hex: AnsiString; RunStartX, BaselineY: Single);
   var
-    Pt: Single;
+    Pt, Ratio: Single;
   begin
     if Hex = '' then Exit;
     Pt := RunFont.FontSize * 72.0 / 96.0;
+    if RunFont.SyntheticBold then
+    begin
+      // Fill and stroke the glyphs with the text colour. The stroke is a
+      // parameter of the text: the text stays text (selectable, same
+      // glyphs of the same font) and stays sharp at any zoom. Its width is
+      // the one Chrome (Skia) uses: 1/24 of the font size up to 9px, 1/32
+      // from 36px, in between linearly. Advances do not change, as in the
+      // view. q/Q keep the rendering mode and the line width to this run.
+      if RunFont.FontSize <= 9 then
+        Ratio := 1 / 24
+      else if RunFont.FontSize >= 36 then
+        Ratio := 1 / 32
+      else
+        Ratio := 1 / 24 + (RunFont.FontSize - 9) / (36 - 9) *
+          (1 / 32 - 1 / 24);
+      EmitLn('q');
+      SetPdfColor(Color, False);
+      EmitLn(PdfFloat(Pt * Ratio) + ' w');
+      EmitLn('1 j');
+    end;
     EmitLn('BT');
     EmitLn('/' + FacePageName(RunFont.Face, RunPage) + ' ' + PdfFloat(Pt) +
       ' Tf');
+    if RunFont.SyntheticBold then
+      EmitLn('2 Tr');
     EmitLn(PdfFloat(PxToPt(RunStartX)) + ' ' +
       PdfFloat(PxToY(BaselineY)) + ' Td');
     EmitLn('<' + Hex + '> Tj');
     EmitLn('ET');
+    if RunFont.SyntheticBold then
+      EmitLn('Q');
   end;
 
 var
