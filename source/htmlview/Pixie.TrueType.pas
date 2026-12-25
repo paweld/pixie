@@ -57,6 +57,15 @@ type
     FCmapFmt4Offset: UInt32;
     FCmapFmt12Offset: UInt32;
 
+    // Kerning, read on first use: the pair adjustment subtables of the
+    // lookups of the GPOS 'kern' feature (FKernStart: first subtable of
+    // each lookup, and the end), else the 'kern' table
+    FKernLoaded: Boolean;
+    FKernSubs: array of UInt32;
+    FKernStart: array of Integer;
+    FKernTable: UInt32;
+    FKernCache: TDictionary<UInt32, Integer>;
+
     function ReadU16(Offset: UInt32): UInt16;
     function ReadI16(Offset: UInt32): Int16;
     function ReadU32(Offset: UInt32): UInt32;
@@ -83,16 +92,31 @@ type
     function BuildSubsetCmap(UsedGlyphs: TPixieGlyphMap): TBytes;
     function AssembleTtfFile(const Tables: array of AnsiString;
       const TableData: array of TBytes): TBytes;
+    function ExtractCollectionFace: Boolean;
+    procedure LoadKerning;
+    function CoverageIndex(Coverage: UInt32; Glyph: UInt16): Integer;
+    function GlyphClass(ClassDef: UInt32; Glyph: UInt16): Integer;
+    function PairAdjustment(Sub: UInt32; Left, Right: UInt16;
+      out Value: Integer): Boolean;
+    function LegacyKerning(Left, Right: UInt16): Integer;
   public
     constructor Create;
     destructor Destroy; override;
 
-    function LoadFromFile(const FileName: string): Boolean;
-    function LoadFromStream(Stream: TStream): Boolean;
+    // FaceIndex: the face of a font collection file (.ttc), which is
+    // loaded as a font file of its own
+    function LoadFromFile(const FileName: string;
+      FaceIndex: Integer = 0): Boolean;
+    function LoadFromStream(Stream: TStream;
+      FaceIndex: Integer = 0): Boolean;
 
     function CharToGlyph(Codepoint: UInt32): UInt16;
     function HasGlyphOutline(GlyphId: UInt16): Boolean;
     function GetGlyphWidth(GlyphId: UInt16): UInt16;
+    // Change of the advance between two glyphs, in font units: the pair
+    // adjustment of the 'kern' feature (GPOS), else of the 'kern' table,
+    // as the text systems of the views apply by default
+    function GetKerning(Left, Right: UInt16): Integer;
     function GetFullData: TBytes;
     function BuildSubsetFont(UsedGlyphs: TPixieGlyphMap): TBytes;
 
@@ -523,10 +547,352 @@ end;
 
 destructor TPixieTrueTypeFont.Destroy;
 begin
+  FKernCache.Free;
   inherited;
 end;
 
-function TPixieTrueTypeFont.LoadFromFile(const FileName: string): Boolean;
+// ---------------------------------------------------------------------------
+// Kerning
+// ---------------------------------------------------------------------------
+
+// The lookups of the 'kern' feature of the script of the text, as the
+// text systems choose them: script 'latn', else 'DFLT', else the first
+// one, its default language system. Without them the 'kern' table is used
+// where the view does that: HarfBuzz (GTK, Qt) and Core Text do, the
+// DirectWrite of the D2D canvas does not (measured: no kerning from the
+// 'kern' table, also in a font without GPOS).
+procedure TPixieTrueTypeFont.LoadKerning;
+var
+  Gpos, GposLen, KernLen, ScriptList, FeatList, LookList, Script, LangSys,
+    Feat, Lookup, Sub: UInt32;
+  I, J, ScriptCount, FeatCount, LookupCount, SubCount, LookupType, Fmt,
+    Chosen: Integer;
+  Index: UInt16;
+  Used: array of Boolean;
+
+  function TagAt(At: UInt32; const Tag: AnsiString): Boolean;
+  begin
+    Result := (At + 4 <= UInt32(Length(FData))) and
+      (FData[At] = Ord(Tag[1])) and (FData[At + 1] = Ord(Tag[2])) and
+      (FData[At + 2] = Ord(Tag[3])) and (FData[At + 3] = Ord(Tag[4]));
+  end;
+
+  procedure UseFeature(FeatIndex: Integer);
+  var
+    K: Integer;
+  begin
+    if (FeatIndex >= FeatCount) or
+       not TagAt(FeatList + 2 + UInt32(FeatIndex) * 6, 'kern') then Exit;
+    Feat := FeatList + ReadU16(FeatList + 2 + UInt32(FeatIndex) * 6 + 4);
+    for K := 0 to ReadU16(Feat + 2) - 1 do
+    begin
+      Index := ReadU16(Feat + 4 + UInt32(K) * 2);
+      if Index < LookupCount then
+        Used[Index] := True;
+    end;
+  end;
+
+begin
+  FKernLoaded := True;
+  FKernSubs := nil;
+  SetLength(FKernStart, 1);
+  FKernStart[0] := 0;
+  FKernTable := 0;
+  if FindTable('GPOS', Gpos, GposLen) and (GposLen >= 10) then
+  begin
+    ScriptList := Gpos + ReadU16(Gpos + 4);
+    FeatList := Gpos + ReadU16(Gpos + 6);
+    LookList := Gpos + ReadU16(Gpos + 8);
+    LookupCount := ReadU16(LookList);
+    FeatCount := ReadU16(FeatList);
+    SetLength(Used, LookupCount);
+    for I := 0 to LookupCount - 1 do
+      Used[I] := False;
+    ScriptCount := ReadU16(ScriptList);
+    Chosen := -1;
+    for I := 0 to ScriptCount - 1 do
+      if TagAt(ScriptList + 2 + UInt32(I) * 6, 'latn') then
+        Chosen := I;
+    if Chosen < 0 then
+      for I := 0 to ScriptCount - 1 do
+        if TagAt(ScriptList + 2 + UInt32(I) * 6, 'DFLT') then
+          Chosen := I;
+    if (Chosen < 0) and (ScriptCount > 0) then
+      Chosen := 0;
+    if Chosen >= 0 then
+    begin
+      Script := ScriptList +
+        ReadU16(ScriptList + 2 + UInt32(Chosen) * 6 + 4);
+      if ReadU16(Script) <> 0 then
+      begin
+        LangSys := Script + ReadU16(Script);
+        Index := ReadU16(LangSys + 2); // required feature
+        if Index <> $FFFF then
+          UseFeature(Index);
+        for J := 0 to ReadU16(LangSys + 4) - 1 do
+          UseFeature(ReadU16(LangSys + 6 + UInt32(J) * 2));
+      end;
+    end;
+    // In lookup order, as they are applied
+    for I := 0 to LookupCount - 1 do
+    begin
+      if not Used[I] then Continue;
+      Lookup := LookList + ReadU16(LookList + 2 + UInt32(I) * 2);
+      LookupType := ReadU16(Lookup);
+      SubCount := ReadU16(Lookup + 4);
+      for J := 0 to SubCount - 1 do
+      begin
+        Sub := Lookup + ReadU16(Lookup + 6 + UInt32(J) * 2);
+        Fmt := LookupType;
+        if Fmt = 9 then
+        begin
+          // Extension: the subtable is further away
+          Fmt := ReadU16(Sub + 2);
+          Sub := Sub + ReadU32(Sub + 4);
+        end;
+        if (Fmt = 2) and ((ReadU16(Sub) = 1) or (ReadU16(Sub) = 2)) then
+        begin
+          SetLength(FKernSubs, Length(FKernSubs) + 1);
+          FKernSubs[High(FKernSubs)] := Sub;
+        end;
+      end;
+      if Length(FKernSubs) > FKernStart[High(FKernStart)] then
+      begin
+        SetLength(FKernStart, Length(FKernStart) + 1);
+        FKernStart[High(FKernStart)] := Length(FKernSubs);
+      end;
+    end;
+  end;
+  {$IF NOT DEFINED(MSWINDOWS) OR DEFINED(LCLqt) OR DEFINED(LCLqt5) OR DEFINED(LCLqt6)}
+  // The 'kern' table (version 0) where GPOS has no kerning for the script
+  if (Length(FKernSubs) = 0) and FindTable('kern', FKernTable, KernLen) and
+     ((KernLen < 4) or (ReadU16(FKernTable) <> 0)) then
+    FKernTable := 0;
+  {$ENDIF}
+end;
+
+// Index of the glyph in an OpenType coverage table, -1 if not covered
+function TPixieTrueTypeFont.CoverageIndex(Coverage: UInt32;
+  Glyph: UInt16): Integer;
+var
+  Lo, Hi, Mid: Integer;
+  G, First, Last: UInt16;
+  Rec: UInt32;
+begin
+  Result := -1;
+  Lo := 0;
+  Hi := ReadU16(Coverage + 2) - 1;
+  case ReadU16(Coverage) of
+    1:
+      while Lo <= Hi do
+      begin
+        Mid := (Lo + Hi) div 2;
+        G := ReadU16(Coverage + 4 + UInt32(Mid) * 2);
+        if G = Glyph then
+          Exit(Mid);
+        if G < Glyph then Lo := Mid + 1 else Hi := Mid - 1;
+      end;
+    2:
+      while Lo <= Hi do
+      begin
+        Mid := (Lo + Hi) div 2;
+        Rec := Coverage + 4 + UInt32(Mid) * 6;
+        First := ReadU16(Rec);
+        Last := ReadU16(Rec + 2);
+        if Glyph < First then
+          Hi := Mid - 1
+        else if Glyph > Last then
+          Lo := Mid + 1
+        else
+          Exit(ReadU16(Rec + 4) + Glyph - First);
+      end;
+  end;
+end;
+
+// Class of the glyph in an OpenType class definition table (0: none)
+function TPixieTrueTypeFont.GlyphClass(ClassDef: UInt32;
+  Glyph: UInt16): Integer;
+var
+  Lo, Hi, Mid: Integer;
+  First, Last: UInt16;
+  Rec: UInt32;
+begin
+  Result := 0;
+  case ReadU16(ClassDef) of
+    1:
+      begin
+        First := ReadU16(ClassDef + 2);
+        if (Glyph >= First) and (Glyph - First < ReadU16(ClassDef + 4)) then
+          Result := ReadU16(ClassDef + 6 + UInt32(Glyph - First) * 2);
+      end;
+    2:
+      begin
+        Lo := 0;
+        Hi := ReadU16(ClassDef + 2) - 1;
+        while Lo <= Hi do
+        begin
+          Mid := (Lo + Hi) div 2;
+          Rec := ClassDef + 4 + UInt32(Mid) * 6;
+          First := ReadU16(Rec);
+          Last := ReadU16(Rec + 2);
+          if Glyph < First then
+            Hi := Mid - 1
+          else if Glyph > Last then
+            Lo := Mid + 1
+          else
+            Exit(ReadU16(Rec + 4));
+        end;
+      end;
+  end;
+end;
+
+function ValueRecordSize(Format: UInt16): UInt32;
+var
+  I: Integer;
+begin
+  Result := 0;
+  for I := 0 to 7 do
+    if (Format and (1 shl I)) <> 0 then
+      Inc(Result, 2);
+end;
+
+// The pair adjustment subtable applies to the pair: Value is the change
+// of the advance of the first glyph (XAdvance of its value record). As in
+// the text systems, a subtable applies when it has the pair (format 1) or
+// covers the first glyph (format 2); the next subtables of the lookup are
+// then not tried.
+function TPixieTrueTypeFont.PairAdjustment(Sub: UInt32; Left, Right: UInt16;
+  out Value: Integer): Boolean;
+var
+  Fmt, Format1, Format2, G: UInt16;
+  Cov, Lo, Hi, Mid, Class1, Class2: Integer;
+  Size1, Size2, PairSet, Rec: UInt32;
+
+  function XAdvance(At: UInt32): Integer;
+  begin
+    if (Format1 and 4) = 0 then
+      Result := 0
+    else
+      Result := ReadI16(At + ValueRecordSize(Format1 and 3));
+  end;
+
+begin
+  Result := False;
+  Value := 0;
+  Fmt := ReadU16(Sub);
+  Cov := CoverageIndex(Sub + ReadU16(Sub + 2), Left);
+  if Cov < 0 then Exit;
+  Format1 := ReadU16(Sub + 4);
+  Format2 := ReadU16(Sub + 6);
+  Size1 := ValueRecordSize(Format1);
+  Size2 := ValueRecordSize(Format2);
+  if Fmt = 1 then
+  begin
+    if Cov >= ReadU16(Sub + 8) then Exit;
+    PairSet := Sub + ReadU16(Sub + 10 + UInt32(Cov) * 2);
+    Lo := 0;
+    Hi := ReadU16(PairSet) - 1;
+    while Lo <= Hi do
+    begin
+      Mid := (Lo + Hi) div 2;
+      Rec := PairSet + 2 + UInt32(Mid) * (2 + Size1 + Size2);
+      G := ReadU16(Rec);
+      if G = Right then
+      begin
+        Value := XAdvance(Rec + 2);
+        Exit(True);
+      end;
+      if G < Right then Lo := Mid + 1 else Hi := Mid - 1;
+    end;
+  end
+  else if Fmt = 2 then
+  begin
+    Class1 := GlyphClass(Sub + ReadU16(Sub + 8), Left);
+    Class2 := GlyphClass(Sub + ReadU16(Sub + 10), Right);
+    if (Class1 >= ReadU16(Sub + 12)) or (Class2 >= ReadU16(Sub + 14)) then
+      Exit;
+    Rec := Sub + 16 + UInt32(Class1 * ReadU16(Sub + 14) + Class2) *
+      (Size1 + Size2);
+    Value := XAdvance(Rec);
+    Result := True;
+  end;
+end;
+
+// The 'kern' table: horizontal format 0 subtables
+function TPixieTrueTypeFont.LegacyKerning(Left, Right: UInt16): Integer;
+var
+  I, Lo, Hi, Mid, Count: Integer;
+  Sub, Rec, Key, K: UInt32;
+  Coverage: UInt16;
+begin
+  Result := 0;
+  Key := (UInt32(Left) shl 16) or Right;
+  Sub := FKernTable + 4;
+  for I := 0 to ReadU16(FKernTable + 2) - 1 do
+  begin
+    Coverage := ReadU16(Sub + 4);
+    Count := ReadU16(Sub + 6);
+    // Format 0, horizontal, not minimum values, not cross-stream
+    if ((Coverage shr 8) = 0) and ((Coverage and 7) = 1) then
+    begin
+      Lo := 0;
+      Hi := Count - 1;
+      while Lo <= Hi do
+      begin
+        Mid := (Lo + Hi) div 2;
+        Rec := Sub + 14 + UInt32(Mid) * 6;
+        K := ReadU32(Rec);
+        if K = Key then
+        begin
+          if (Coverage and 8) <> 0 then
+            Result := ReadI16(Rec + 4)
+          else
+            Inc(Result, ReadI16(Rec + 4));
+          Break;
+        end;
+        if K < Key then Lo := Mid + 1 else Hi := Mid - 1;
+      end;
+      // The 16-bit length overflows in big tables: computed instead
+      Sub := Sub + 14 + UInt32(Count) * 6;
+    end
+    else
+      Sub := Sub + ReadU16(Sub + 2);
+  end;
+end;
+
+function TPixieTrueTypeFont.GetKerning(Left, Right: UInt16): Integer;
+var
+  Key: UInt32;
+  L, S, V: Integer;
+begin
+  Result := 0;
+  if not FKernLoaded then
+    LoadKerning;
+  if ((Length(FKernSubs) = 0) and (FKernTable = 0)) or (Left = 0) or
+     (Right = 0) then Exit;
+  Key := (UInt32(Left) shl 16) or Right;
+  if FKernCache = nil then
+    FKernCache := TDictionary<UInt32, Integer>.Create
+  else if FKernCache.TryGetValue(Key, Result) then
+    Exit;
+  if Length(FKernSubs) > 0 then
+  begin
+    // Each lookup adds its adjustment
+    for L := 0 to High(FKernStart) - 1 do
+      for S := FKernStart[L] to FKernStart[L + 1] - 1 do
+        if PairAdjustment(FKernSubs[S], Left, Right, V) then
+        begin
+          Inc(Result, V);
+          Break;
+        end;
+  end
+  else
+    Result := LegacyKerning(Left, Right);
+  FKernCache.Add(Key, Result);
+end;
+
+function TPixieTrueTypeFont.LoadFromFile(const FileName: string;
+  FaceIndex: Integer): Boolean;
 var
   Stream: TFileStream;
 begin
@@ -535,7 +901,7 @@ begin
   try
     Stream := TFileStream.Create(FileName, fmOpenRead or fmShareDenyNone);
     try
-      Result := LoadFromStream(Stream);
+      Result := LoadFromStream(Stream, FaceIndex);
     finally
       Stream.Free;
     end;
@@ -544,7 +910,41 @@ begin
   end;
 end;
 
-function TPixieTrueTypeFont.LoadFromStream(Stream: TStream): Boolean;
+// The face at FTableBase of a font collection made a font file of its own:
+// the tables of the face are copied, so offsets, the full font data and
+// subsets are those of a plain font file
+function TPixieTrueTypeFont.ExtractCollectionFace: Boolean;
+var
+  NumTables, I: Integer;
+  Rec, Offset, Len: UInt32;
+  Tags: array of AnsiString;
+  Datas: array of TBytes;
+begin
+  Result := False;
+  if Length(FData) < Integer(FTableBase) + 12 then Exit;
+  NumTables := ReadU16(FTableBase + 4);
+  if Length(FData) < Integer(FTableBase) + 12 + NumTables * 16 then Exit;
+  SetLength(Tags, NumTables);
+  SetLength(Datas, NumTables);
+  for I := 0 to NumTables - 1 do
+  begin
+    Rec := FTableBase + 12 + UInt32(I) * 16;
+    Offset := ReadU32(Rec + 8);
+    Len := ReadU32(Rec + 12);
+    if UInt64(Offset) + Len > UInt64(Length(FData)) then Exit;
+    SetLength(Tags[I], 4);
+    Move(FData[Rec], Tags[I][1], 4);
+    SetLength(Datas[I], Len);
+    if Len > 0 then
+      Move(FData[Offset], Datas[I][0], Len);
+  end;
+  FData := AssembleTtfFile(Tags, Datas);
+  FTableBase := 0;
+  Result := Length(FData) > 12;
+end;
+
+function TPixieTrueTypeFont.LoadFromStream(Stream: TStream;
+  FaceIndex: Integer): Boolean;
 begin
   Result := False;
   try
@@ -552,15 +952,19 @@ begin
     Stream.Position := 0;
     if Stream.Read(FData[0], Length(FData)) <> Length(FData) then Exit;
 
-    // Detect TTC (TrueType Collection) — use first font
+    // TTC (TrueType Collection): the face FaceIndex
     FTableBase := 0;
     if (Length(FData) >= 16) and
        (FData[0] = Ord('t')) and (FData[1] = Ord('t')) and
        (FData[2] = Ord('c')) and (FData[3] = Ord('f')) then
     begin
-      if ReadU32(8) = 0 then Exit; // numFonts = 0
-      FTableBase := ReadU32(12);   // offset to first font
-    end;
+      if (FaceIndex < 0) or (UInt32(FaceIndex) >= ReadU32(8)) or
+         (Length(FData) < 16 + (FaceIndex + 1) * 4) then Exit;
+      FTableBase := ReadU32(12 + UInt32(FaceIndex) * 4);
+      if not ExtractCollectionFace then Exit;
+    end
+    else if FaceIndex <> 0 then
+      Exit;
 
     if not ParseHead then Exit;
     if not ParseHhea then Exit;

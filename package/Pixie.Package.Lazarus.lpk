@@ -354,6 +354,10 @@
         <UnitName Value="Pixie.PdfWriter"/>
       </Item>
       <Item>
+        <Filename Value="../source/htmlview/Pixie.PdfFontMatch.pas"/>
+        <UnitName Value="Pixie.PdfFontMatch"/>
+      </Item>
+      <Item>
         <Filename Value="../source/htmlview/Pixie.Canvas.Pdf.pas"/>
         <UnitName Value="Pixie.Canvas.Pdf"/>
       </Item>

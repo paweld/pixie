@@ -195,6 +195,7 @@
         <DCCReference Include="..\source\common\Pixie.SvgToPdf.pas"/>
         <DCCReference Include="..\source\htmlview\Pixie.TrueType.pas"/>
         <DCCReference Include="..\source\htmlview\Pixie.PdfWriter.pas"/>
+        <DCCReference Include="..\source\htmlview\Pixie.PdfFontMatch.pas"/>
         <DCCReference Include="..\source\htmlview\Pixie.Canvas.Pdf.pas"/>
         <DCCReference Include="..\source\htmlview\Pixie.PdfExport.pas"/>
         <DCCReference Include="..\source\svgview\Pixie.SvgView.VCL.pas"/>

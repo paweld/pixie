@@ -122,6 +122,7 @@ contains
   Pixie.SvgToPdf in '..\source\common\Pixie.SvgToPdf.pas',
   Pixie.TrueType in '..\source\htmlview\Pixie.TrueType.pas',
   Pixie.PdfWriter in '..\source\htmlview\Pixie.PdfWriter.pas',
+  Pixie.PdfFontMatch in '..\source\htmlview\Pixie.PdfFontMatch.pas',
   Pixie.Canvas.Pdf in '..\source\htmlview\Pixie.Canvas.Pdf.pas',
   Pixie.PdfExport in '..\source\htmlview\Pixie.PdfExport.pas',
   Pixie.SvgView.VCL in '..\source\svgview\Pixie.SvgView.VCL.pas',

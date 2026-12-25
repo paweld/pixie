@@ -13,7 +13,7 @@ uses
   SysUtils, Classes, Math, Generics.Collections,
   Pixie.Types, Pixie.WebColor, Pixie.Borders,
   Pixie.GradientLayer, Pixie.FontDescription,
-  Pixie.Canvas, Pixie.TrueType, Pixie.PdfWriter;
+  Pixie.Canvas, Pixie.TrueType, Pixie.PdfWriter, Pixie.PdfFontMatch;
 
 type
   TPixieUInt16List = TList<UInt16>;
@@ -85,6 +85,23 @@ type
     // Bold asked for and the view of this platform emboldens the face (see
     // PdfSyntheticBold): the text is filled and stroked (rendering mode 2)
     SyntheticBold: Boolean;
+    // Italic asked for and the view slants the face (no italic face): the
+    // text matrix is skewed by PdfObliqueSkew
+    SyntheticOblique: Boolean;
+    // Extra advance of each glyph of synthetic bold text, in pixels (the
+    // emboldening of DirectWrite makes the glyphs wider)
+    BoldAdvance: Single;
+    // Weight and style asked for (font fallback asks with them)
+    Weight: Integer;
+    Italic: Boolean;
+  end;
+
+  // Synthetic bold and oblique of a face as the view shows it; Matched:
+  // decided by the text system of the view (TPixieFontMatcher)
+  TPixiePdfFontSim = record
+    Matched: Boolean;
+    Bold: Boolean;
+    Oblique: Boolean;
   end;
 
   TPixiePdfFontInfoList = TObjectList<TPixiePdfFontInfo>;
@@ -136,6 +153,8 @@ type
     FFonts: TPixiePdfFontInfoList;
     // Font file lookups of this export: the font folders are read once
     FFontFiles: TPixieFontFileIndex;
+    // Faces chosen by the text system of the view, where there is one
+    FMatcher: TPixieFontMatcher;
     FFaces: TPixiePdfFontFaceList;
     FInstalledFonts: TPixiePdfInstalledFontList;
     FImages: TPixiePdfImageInfoList;
@@ -167,8 +186,13 @@ type
       const R: TPixieBorderRadiuses);
     function FindInstalledFont(const Family: string;
       Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
+    function FontFromFile(const Path: string;
+      FaceIndex: Integer): TPixieTrueTypeFont;
     function FindOrCreateFont(const Family: string;
-      Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
+      Weight: Integer; Italic: Boolean): TPixieTrueTypeFont; overload;
+    function FindOrCreateFont(const Family: string;
+      Weight: Integer; Italic: Boolean;
+      out Sim: TPixiePdfFontSim): TPixieTrueTypeFont; overload;
     function AllocFontName: AnsiString;
     function FindOrCreateFace(TtFont: TPixieTrueTypeFont): TPixiePdfFontFace;
     function SimpleFontCode(Face: TPixiePdfFontFace; Codepoint: UInt32;
@@ -379,6 +403,7 @@ begin
   FFaces := TPixiePdfFontFaceList.Create(True);
   FInstalledFonts := TPixiePdfInstalledFontList.Create(True);
   FFontFiles := TPixieFontFileIndex.Create;
+  FMatcher := TPixieFontMatcher.Create;
   FImages := TPixiePdfImageInfoList.Create(True);
   FAllPages := TPixiePdfObjectRefList.Create;
   FContentStream := TMemoryStream.Create;
@@ -405,6 +430,7 @@ begin
   // After the infos and faces, which refer to the installed fonts
   FInstalledFonts.Free;
   FFontFiles.Free;
+  FMatcher.Free;
   inherited;
 end;
 
@@ -597,11 +623,67 @@ begin
   end;
 end;
 
+// A face of a font file, kept in the font cache by file and face
+function TPixiePdfCanvas.FontFromFile(const Path: string;
+  FaceIndex: Integer): TPixieTrueTypeFont;
+var
+  Key: string;
+begin
+  Key := 'file:' + LowerCase(Path) + '|' + IntToStr(FaceIndex);
+  if FFontCache.TryGetValue(Key, Result) then
+    Exit;
+  Result := TPixieTrueTypeFont.Create;
+  if Result.LoadFromFile(Path, FaceIndex) then
+    FFontCache.Add(Key, Result)
+  else
+  begin
+    Result.Free;
+    Result := nil;
+  end;
+end;
+
 function TPixiePdfCanvas.FindOrCreateFont(const Family: string;
   Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
 var
-  Key, FilePath: string;
+  Sim: TPixiePdfFontSim;
 begin
+  Result := FindOrCreateFont(Family, Weight, Italic, Sim);
+end;
+
+function TPixiePdfCanvas.FindOrCreateFont(const Family: string;
+  Weight: Integer; Italic: Boolean;
+  out Sim: TPixiePdfFontSim): TPixieTrueTypeFont;
+var
+  Key, FilePath: string;
+  M: TPixieFontMatch;
+  I: Integer;
+begin
+  Sim.Matched := False;
+  Sim.Bold := False;
+  Sim.Oblique := False;
+
+  // The face the view uses (Windows: DirectWrite, as the D2D canvas):
+  // the same file and face, and the same simulations
+  if FMatcher.Available and FMatcher.Match(Family, Weight, Italic, M) then
+  begin
+    Result := nil;
+    if M.MemoryFont <> 0 then
+    begin
+      I := Integer(M.MemoryFont) - 1;
+      if (I >= 0) and (I < FInstalledFonts.Count) then
+        Result := FInstalledFonts[I].TtFont;
+    end
+    else
+      Result := FontFromFile(M.Path, M.FaceIndex);
+    if Result <> nil then
+    begin
+      Sim.Matched := True;
+      Sim.Bold := M.SimulatedBold;
+      Sim.Oblique := M.SimulatedOblique;
+      Exit;
+    end;
+  end;
+
   // Fonts of the document (@font-face) come before the system fonts and
   // the fonts put in the font cache, as in a browser
   Result := FindInstalledFont(Family, Weight, Italic);
@@ -842,9 +924,84 @@ var
   I, J: Integer;
   GlyphId: UInt16;
   TtFont: TPixieTrueTypeFont;
-  Scale: Single;
-  SpaceGlyph: UInt16;
+  M: TPixieFontMatch;
+  FbScale, Size: Single;
+
+  function MakeInfo(const Family: string; ASize: Single;
+    Bold, Oblique: Boolean): TPixiePdfFontInfo;
+  var
+    Scale: Single;
+    SpaceGlyph: UInt16;
+  begin
+    Result := TPixiePdfFontInfo.Create;
+    Result.TtFont := TtFont;
+    Result.FamilyName := Family;
+    Result.FontSize := ASize;
+    Result.DecorationLine := Primary.DecorationLine;
+    Result.SyntheticBold := Bold;
+    Result.SyntheticOblique := Oblique;
+    Result.Weight := Primary.Weight;
+    Result.Italic := Primary.Italic;
+    {$IFDEF MSWINDOWS}
+    if Bold then
+      Result.BoldAdvance := Round(TtFont.UnitsPerEm / 50) *
+        (ASize / TtFont.UnitsPerEm);
+    {$ENDIF}
+    Result.Face := FindOrCreateFace(TtFont);
+
+    Scale := ASize / TtFont.UnitsPerEm;
+    Result.Metrics := Primary.Metrics;
+    Result.Metrics.Ascent := TtFont.Ascent * Scale;
+    Result.Metrics.Descent := Abs(TtFont.Descent) * Scale;
+    Result.Metrics.Height := Result.Metrics.Ascent + Result.Metrics.Descent;
+    if TtFont.XHeight > 0 then
+      Result.Metrics.XHeight := TtFont.XHeight * Scale
+    else
+      Result.Metrics.XHeight := Result.Metrics.Ascent * 0.53;
+    SpaceGlyph := TtFont.CharToGlyph(Ord('0'));
+    if SpaceGlyph <> 0 then
+      Result.Metrics.ChWidth := TtFont.GetGlyphWidth(SpaceGlyph) * Scale
+    else
+      Result.Metrics.ChWidth := ASize * 0.5;
+    FFonts.Add(Result);
+  end;
+
 begin
+  // The font the view falls back to (Windows: the system font fallback of
+  // DirectWrite, as the text layouts of the D2D canvas), with its
+  // simulations and size
+  if FMatcher.Available then
+  begin
+    Result := nil;
+    if not FMatcher.MatchFallback(Primary.FamilyName, Primary.Weight,
+      Primary.Italic, Codepoint, M, FbScale) then Exit;
+    TtFont := nil;
+    if M.MemoryFont <> 0 then
+    begin
+      I := Integer(M.MemoryFont) - 1;
+      if (I >= 0) and (I < FInstalledFonts.Count) then
+        TtFont := FInstalledFonts[I].TtFont;
+    end
+    else
+      TtFont := FontFromFile(M.Path, M.FaceIndex);
+    if (TtFont = nil) or (TtFont = Primary.TtFont) or
+       (TtFont.CharToGlyph(Codepoint) = 0) then Exit;
+    Size := Primary.FontSize * FbScale;
+    for I := 0 to FFonts.Count - 1 do
+    begin
+      Result := FFonts[I];
+      if (Result.TtFont = TtFont) and
+         (Abs(Result.FontSize - Size) < 0.01) and
+         (Result.SyntheticBold = M.SimulatedBold) and
+         (Result.SyntheticOblique = M.SimulatedOblique) and
+         (Result.DecorationLine = Primary.DecorationLine) then
+        Exit;
+    end;
+    Result := MakeInfo(TtFont.FamilyName, Size, M.SimulatedBold,
+      M.SimulatedOblique);
+    Exit;
+  end;
+
   // Check if any already-loaded fallback font has this glyph
   for I := 0 to FFonts.Count - 1 do
   begin
@@ -869,29 +1026,8 @@ begin
       if (GlyphId <> 0) and TtFont.HasGlyphOutline(GlyphId) then
       begin
         // Create a new TPixiePdfFontInfo for this fallback
-        Result := TPixiePdfFontInfo.Create;
-        Result.TtFont := TtFont;
-        Result.FamilyName := FallbackFamilies[J];
-        Result.FontSize := Primary.FontSize;
-        Result.DecorationLine := Primary.DecorationLine;
-        Result.Face := FindOrCreateFace(TtFont);
-
-        Scale := Primary.FontSize / TtFont.UnitsPerEm;
-        Result.Metrics := Primary.Metrics;
-        Result.Metrics.Ascent := TtFont.Ascent * Scale;
-        Result.Metrics.Descent := Abs(TtFont.Descent) * Scale;
-        Result.Metrics.Height := Result.Metrics.Ascent + Result.Metrics.Descent;
-        if TtFont.XHeight > 0 then
-          Result.Metrics.XHeight := TtFont.XHeight * Scale
-        else
-          Result.Metrics.XHeight := Result.Metrics.Ascent * 0.53;
-        SpaceGlyph := TtFont.CharToGlyph(Ord('0'));
-        if SpaceGlyph <> 0 then
-          Result.Metrics.ChWidth := TtFont.GetGlyphWidth(SpaceGlyph) * Scale
-        else
-          Result.Metrics.ChWidth := Primary.FontSize * 0.5;
-
-        FFonts.Add(Result);
+        Result := MakeInfo(FallbackFamilies[J], Primary.FontSize, False,
+          False);
         Exit;
       end;
     end;
@@ -1876,6 +2012,7 @@ begin
   Entry.Active := True;
   FInstalledFonts.Add(Entry);
   Handle := PtrUInt(FInstalledFonts.Count); // 1-based index
+  FMatcher.AddMemoryFont(Handle, Data, Size);
   Result := True;
 end;
 
@@ -1883,13 +2020,50 @@ procedure TPixiePdfCanvas.UninstallFont(Handle: PtrUInt);
 begin
   // Only hidden from new fonts: the font object stays until Destroy
   if (Handle >= 1) and (Handle <= PtrUInt(FInstalledFonts.Count)) then
+  begin
     FInstalledFonts[Integer(Handle) - 1].Active := False;
+    FMatcher.RemoveMemoryFont(Handle);
+  end;
 end;
+
+var
+  // Font matcher of the canvas resolving a CSS family list (CreateFont)
+  GPdfFontMatcher: TPixieFontMatcher = nil;
 
 function CheckPdfFont(const Name: string): Boolean;
 begin
-  // Accept all — we resolve to files ourselves
-  Result := True;
+  // The view takes the first family of the list that is there (Windows:
+  // as CheckFontCb of the D2D canvas). Without a font matcher all names
+  // are taken: the font files are looked up by FindOrCreateFont.
+  if (GPdfFontMatcher <> nil) and GPdfFontMatcher.Available then
+    Result := GPdfFontMatcher.HasFamily(Name)
+  else
+    Result := True;
+end;
+
+const
+  // Slant of synthetic oblique text (shift to the right per unit of
+  // height), as the view of this platform slants a face that has no
+  // italic: Qt on Linux FT_GlyphSlot_Oblique of FreeType (0x366A / 65536),
+  // Windows DirectWrite (measured), macOS none (the Core Graphics canvas
+  // does not slant), GTK the matrix of fontconfig 90-synthetic.conf
+  {$IF (DEFINED(LCLqt) OR DEFINED(LCLqt5) OR DEFINED(LCLqt6)) AND DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  PdfObliqueSkew = 0.2126;
+  {$ELSEIF DEFINED(MSWINDOWS)}
+  PdfObliqueSkew = 0.34;
+  {$ELSEIF DEFINED(DARWIN)}
+  PdfObliqueSkew = 0;
+  {$ELSE}
+  PdfObliqueSkew = 0.2;
+  {$ENDIF}
+
+// Synthetic oblique where no font matcher decides it: italic asked for and
+// the face is not italic, where the view slants such faces
+function PdfSyntheticOblique(Italic: Boolean;
+  TtFont: TPixieTrueTypeFont): Boolean;
+begin
+  Result := Italic and (PdfObliqueSkew <> 0) and
+    ((TtFont.FsSelection and 1) = 0) and (TtFont.ItalicAngle = 0);
 end;
 
 {$IF (DEFINED(LCLqt) OR DEFINED(LCLqt5) OR DEFINED(LCLqt6)) AND DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
@@ -1951,30 +2125,46 @@ var
   Scale: Single;
   SpaceGlyph: UInt16;
   I: Integer;
-  Synthetic, FromFontFace: Boolean;
+  Synthetic, Oblique, FromFontFace: Boolean;
+  Sim: TPixiePdfFontSim;
 begin
   FillChar(Metrics, SizeOf(Metrics), 0);
 
-  Family := PixieResolveFontFamily(Descr.Family, CheckPdfFont);
+  GPdfFontMatcher := FMatcher;
+  try
+    Family := PixieResolveFontFamily(Descr.Family, CheckPdfFont);
+  finally
+    GPdfFontMatcher := nil;
+  end;
 
   TtFont := FindOrCreateFont(Family, Descr.Weight,
-    Descr.Style = fstItalic);
+    Descr.Style = fstItalic, Sim);
   if TtFont = nil then
   begin
     Result := 0;
     Exit;
   end;
 
-  // Synthetic bold where the view of this platform emboldens the face
-  FromFontFace := False;
-  for I := 0 to FInstalledFonts.Count - 1 do
-    if FInstalledFonts[I].TtFont = TtFont then
-    begin
-      FromFontFace := True;
-      Break;
-    end;
-  Synthetic := PdfSyntheticBold(Descr.Weight, TtFont, Descr.Size,
-    FromFontFace);
+  if Sim.Matched then
+  begin
+    // Decided by the text system of the view
+    Synthetic := Sim.Bold;
+    Oblique := Sim.Oblique;
+  end
+  else
+  begin
+    // Synthetic bold where the view of this platform emboldens the face
+    FromFontFace := False;
+    for I := 0 to FInstalledFonts.Count - 1 do
+      if FInstalledFonts[I].TtFont = TtFont then
+      begin
+        FromFontFace := True;
+        Break;
+      end;
+    Synthetic := PdfSyntheticBold(Descr.Weight, TtFont, Descr.Size,
+      FromFontFace);
+    Oblique := PdfSyntheticOblique(Descr.Style = fstItalic, TtFont);
+  end;
 
   // Reuse existing font info if same font and size (avoids duplicate
   // PDF font objects and ensures glyph registration is shared)
@@ -1984,7 +2174,8 @@ begin
     if (Info.TtFont = TtFont) and
        (Abs(Info.FontSize - Descr.Size) < 0.01) and
        (Info.DecorationLine = Descr.DecorationLine) and
-       (Info.SyntheticBold = Synthetic) then
+       (Info.SyntheticBold = Synthetic) and
+       (Info.SyntheticOblique = Oblique) then
     begin
       Metrics := Info.Metrics;
       Result := TPixieFontHandle(Info);
@@ -1998,6 +2189,16 @@ begin
   Info.FontSize := Descr.Size;
   Info.DecorationLine := Descr.DecorationLine;
   Info.SyntheticBold := Synthetic;
+  Info.SyntheticOblique := Oblique;
+  Info.Weight := Descr.Weight;
+  Info.Italic := Descr.Style = fstItalic;
+  {$IFDEF MSWINDOWS}
+  // DirectWrite widens each glyph of emboldened text by 1/50 em (rounded
+  // to font units), measured with the D2D canvas
+  if Synthetic then
+    Info.BoldAdvance := Round(TtFont.UnitsPerEm / 50) *
+      (Descr.Size / TtFont.UnitsPerEm);
+  {$ENDIF}
   Info.Face := FindOrCreateFace(TtFont);
   FFonts.Add(Info);
 
@@ -2042,7 +2243,7 @@ var
   Scale: Single;
   I, Len: Integer;
   Codepoint: UInt32;
-  GlyphId: UInt16;
+  GlyphId, PrevGlyph: UInt16;
   TotalWidth: Single;
 begin
   Result := 0;
@@ -2052,6 +2253,7 @@ begin
 
   Scale := Info.FontSize / Info.TtFont.UnitsPerEm;
   TotalWidth := 0;
+  PrevGlyph := 0;
   I := 1;
   Len := Length(Text);
 
@@ -2069,10 +2271,19 @@ begin
         GlyphId := Fallback.TtFont.CharToGlyph(Codepoint);
         TotalWidth := TotalWidth + Fallback.TtFont.GetGlyphWidth(GlyphId) *
           (Fallback.FontSize / Fallback.TtFont.UnitsPerEm);
+        PrevGlyph := 0;
         Continue;
       end;
     end;
+    // Kerning of the pair, as DrawText draws it
+    if PrevGlyph <> 0 then
+      TotalWidth := TotalWidth +
+        Info.TtFont.GetKerning(PrevGlyph, GlyphId) * Scale;
+    PrevGlyph := GlyphId;
     TotalWidth := TotalWidth + Info.TtFont.GetGlyphWidth(GlyphId) * Scale;
+    // Emboldening widens the glyphs that have an outline (not spaces)
+    if (Info.BoldAdvance > 0) and Info.TtFont.HasGlyphOutline(GlyphId) then
+      TotalWidth := TotalWidth + Info.BoldAdvance;
   end;
 
   Result := TotalWidth;
@@ -2085,18 +2296,33 @@ procedure TPixiePdfCanvas.DrawText(const Text: string;
   procedure FlushRun(RunFont: TPixiePdfFontInfo; RunPage: Integer;
     const Hex: AnsiString; RunStartX, BaselineY: Single);
   var
-    Pt, Ratio: Single;
+    Pt, StrokeW, X0, Y0: Single;
+    {$IFNDEF MSWINDOWS}
+    Ratio: Single;
+    {$ENDIF}
   begin
     if Hex = '' then Exit;
     Pt := RunFont.FontSize * 72.0 / 96.0;
+    X0 := PxToPt(RunStartX);
+    Y0 := PxToY(BaselineY);
     if RunFont.SyntheticBold then
     begin
       // Fill and stroke the glyphs with the text colour. The stroke is a
       // parameter of the text: the text stays text (selectable, same
-      // glyphs of the same font) and stays sharp at any zoom. Its width is
-      // the one Chrome (Skia) uses: 1/24 of the font size up to 9px, 1/32
-      // from 36px, in between linearly. Advances do not change, as in the
-      // view. q/Q keep the rendering mode and the line width to this run.
+      // glyphs of the same font) and stays sharp at any zoom. q/Q keep the
+      // rendering mode, the line width and the character spacing to this
+      // run. The stroke is as thick as the view makes the glyphs:
+      {$IFDEF MSWINDOWS}
+      // DirectWrite grows the outline by 1/50 em to the right and upwards
+      // (measured): a stroke of that width, moved by half of it so that
+      // the left side and the baseline stay; each glyph is wider by
+      // BoldAdvance (character spacing)
+      StrokeW := Pt / 50;
+      X0 := X0 + StrokeW / 2;
+      Y0 := Y0 + StrokeW / 2;
+      {$ELSE}
+      // as in Chrome (Skia), 1/24 of the font size up to 9px, 1/32 from
+      // 36px, in between linearly; advances do not change, as in the view
       if RunFont.FontSize <= 9 then
         Ratio := 1 / 24
       else if RunFont.FontSize >= 36 then
@@ -2104,19 +2330,30 @@ procedure TPixiePdfCanvas.DrawText(const Text: string;
       else
         Ratio := 1 / 24 + (RunFont.FontSize - 9) / (36 - 9) *
           (1 / 32 - 1 / 24);
+      StrokeW := Pt * Ratio;
+      {$ENDIF}
       EmitLn('q');
       SetPdfColor(Color, False);
-      EmitLn(PdfFloat(Pt * Ratio) + ' w');
+      EmitLn(PdfFloat(StrokeW) + ' w');
       EmitLn('1 j');
     end;
     EmitLn('BT');
     EmitLn('/' + FacePageName(RunFont.Face, RunPage) + ' ' + PdfFloat(Pt) +
       ' Tf');
     if RunFont.SyntheticBold then
+    begin
       EmitLn('2 Tr');
-    EmitLn(PdfFloat(PxToPt(RunStartX)) + ' ' +
-      PdfFloat(PxToY(BaselineY)) + ' Td');
-    EmitLn('<' + Hex + '> Tj');
+      if RunFont.BoldAdvance > 0 then
+        EmitLn(PdfFloat(PxToPt(RunFont.BoldAdvance)) + ' Tc');
+    end;
+    if RunFont.SyntheticOblique then
+      // Slanted around the baseline, as the view slants the glyphs
+      EmitLn('1 0 ' + PdfFloat(PdfObliqueSkew) + ' 1 ' + PdfFloat(X0) +
+        ' ' + PdfFloat(Y0) + ' Tm')
+    else
+      EmitLn(PdfFloat(X0) + ' ' + PdfFloat(Y0) + ' Td');
+    // Hex: glyph codes and the kerning between them (a TJ array)
+    EmitLn('[<' + Hex + '>] TJ');
     EmitLn('ET');
     if RunFont.SyntheticBold then
       EmitLn('Q');
@@ -2130,7 +2367,9 @@ var
   GlyphId: UInt16;
   HexStr: AnsiString;
   UseFont: TPixiePdfFontInfo;
-  Code, Page, CurPage: Integer;
+  Code, Page, CurPage, Kern: Integer;
+  PrevGlyph: UInt16;
+  KernAdjust, Cancel: Single;
 begin
   if Handle = 0 then Exit;
   Info := TPixiePdfFontInfo(Handle);
@@ -2146,6 +2385,8 @@ begin
   CurX := X;
   RunStartX := X;
   HexStr := '';
+  PrevGlyph := 0;
+  Cancel := 0;
   I := 1;
   Len := Length(Text);
   while I <= Len do
@@ -2173,11 +2414,29 @@ begin
       HexStr := '';
       RunStartX := CurX;
       CurFont := UseFont;
+      PrevGlyph := 0;
+      Cancel := 0;
     end;
 
     // Get glyph from the active font
     GlyphId := CurFont.TtFont.CharToGlyph(Codepoint);
     RegisterFontUsedGlyph(CurFont, GlyphId, Codepoint);
+
+    // Kerning of the pair (as DoMeasureText): the glyph moves by it. Cancel:
+    // the character spacing of synthetic bold after a glyph without an
+    // outline, which the view does not widen
+    KernAdjust := Cancel;
+    Cancel := 0;
+    Kern := 0;
+    if PrevGlyph <> 0 then
+      Kern := CurFont.TtFont.GetKerning(PrevGlyph, GlyphId);
+    PrevGlyph := GlyphId;
+    if Kern <> 0 then
+    begin
+      CurX := CurX + Kern * (CurFont.FontSize / CurFont.TtFont.UnitsPerEm);
+      // In thousandths of the font size, subtracted from the position
+      KernAdjust := KernAdjust - Kern * 1000 / CurFont.TtFont.UnitsPerEm;
+    end;
     GlyphW := CurFont.TtFont.GetGlyphWidth(GlyphId) *
       (CurFont.FontSize / CurFont.TtFont.UnitsPerEm);
     if FFontEmbedding = pfeNone then
@@ -2190,12 +2449,26 @@ begin
         HexStr := '';
         RunStartX := CurX;
         CurPage := Page;
+        KernAdjust := 0;
       end;
+      if (KernAdjust <> 0) and (HexStr <> '') then
+        HexStr := HexStr + '>' + PdfFloat(KernAdjust) + '<';
       HexStr := HexStr + AnsiString(LowerCase(IntToHex(Code, 2)));
     end
     else
+    begin
+      if (KernAdjust <> 0) and (HexStr <> '') then
+        HexStr := HexStr + '>' + PdfFloat(KernAdjust) + '<';
       HexStr := HexStr + AnsiString(LowerCase(IntToHex(GlyphId, 4)));
+    end;
     CurX := CurX + GlyphW;
+    if CurFont.BoldAdvance > 0 then
+    begin
+      if CurFont.TtFont.HasGlyphOutline(GlyphId) then
+        CurX := CurX + CurFont.BoldAdvance
+      else
+        Cancel := CurFont.BoldAdvance / CurFont.FontSize * 1000;
+    end;
   end;
 
   // Flush remaining run
