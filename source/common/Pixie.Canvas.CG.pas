@@ -70,6 +70,8 @@ type
     procedure ClearDashPattern;
     procedure DrawBorderSide(const Border: TPixieBorder;
       X1, Y1, X2, Y2: Single);
+    function FillSnappedSide(const Border: TPixieBorder;
+      X1, Y1, X2, Y2: CGFloat): Boolean;
     function LoadSvgFile(const Path: string): TPixieImageHandle;
   public
     constructor Create;
@@ -866,10 +868,35 @@ begin
   CGContextSetLineDash(FCG, 0, nil, 0);
 end;
 
+// Fills a border side given in device pixels (any two opposite corners)
+// without anti-aliasing. Returns False for styles that must be stroked
+// (dotted, dashed, double).
+function TPixieCGCanvas.FillSnappedSide(const Border: TPixieBorder;
+  X1, Y1, X2, Y2: CGFloat): Boolean;
+var
+  R: CGRect;
+begin
+  Result := False;
+  if (Border.Width <= 0) or (Border.Style in [bsNone, bsHidden, bsDotted,
+     bsDashed, bsDouble]) then
+    Exit;
+  R := CGContextConvertRectToUserSpace(FCG, CGRectMake(Min(X1, X2),
+    Min(Y1, Y2), Abs(X2 - X1), Abs(Y2 - Y1)));
+  CGContextSaveGState(FCG);
+  CGContextSetShouldAntialias(FCG, 0); // CBool: 0 = false
+  SetFillColor(Border.Color);
+  CGContextFillRect(FCG, R);
+  CGContextRestoreGState(FCG);
+  Result := True;
+end;
+
 procedure TPixieCGCanvas.DrawBorders(const Borders: TPixieBorders;
   const Pos: TPixiePosition; IsRoot: Boolean);
 var
   X, Y, W, H: Single;
+  M: CGAffineTransform;
+  Snap: Boolean;
+  DL, DT, DR, DB, SX, SY: CGFloat;
 begin
   if FCG = nil then Exit;
   if not Borders.IsVisible then Exit;
@@ -891,25 +918,47 @@ begin
     end;
   end;
 
+  // Snap the box to device pixels and fill solid sides inwards from its
+  // edges, so thin borders stay crisp and corners meet exactly (as in the
+  // Cairo, Qt and D2D canvases). The device y axis may point up or down
+  // (flipped NSView or not): SY carries its direction.
+  M := CGContextGetUserSpaceToDeviceSpaceTransform(FCG);
+  Snap := (M.b = 0) and (M.c = 0) and (M.a > 0) and (M.d <> 0);
+  SX := M.a;
+  SY := M.d;
+  DL := Floor(X * SX + M.tx + 0.5);
+  DR := Floor((X + W) * SX + M.tx + 0.5);
+  DT := Floor(Y * SY + M.ty + 0.5);
+  DB := Floor((Y + H) * SY + M.ty + 0.5);
+  if SY > 0 then SY := 1 else SY := -1;
+
   // Top
-  DrawBorderSide(Borders.Top,
-    X, Y + Borders.Top.Width / 2,
-    X + W, Y + Borders.Top.Width / 2);
+  if not (Snap and FillSnappedSide(Borders.Top, DL, DT, DR,
+     DT + SY * Max(1, Round(Borders.Top.Width * Abs(M.d))))) then
+    DrawBorderSide(Borders.Top,
+      X, Y + Borders.Top.Width / 2,
+      X + W, Y + Borders.Top.Width / 2);
 
   // Right
-  DrawBorderSide(Borders.Right,
-    X + W - Borders.Right.Width / 2, Y,
-    X + W - Borders.Right.Width / 2, Y + H);
+  if not (Snap and FillSnappedSide(Borders.Right,
+     DR - Max(1, Round(Borders.Right.Width * SX)), DT, DR, DB)) then
+    DrawBorderSide(Borders.Right,
+      X + W - Borders.Right.Width / 2, Y,
+      X + W - Borders.Right.Width / 2, Y + H);
 
   // Bottom
-  DrawBorderSide(Borders.Bottom,
-    X, Y + H - Borders.Bottom.Width / 2,
-    X + W, Y + H - Borders.Bottom.Width / 2);
+  if not (Snap and FillSnappedSide(Borders.Bottom, DL,
+     DB - SY * Max(1, Round(Borders.Bottom.Width * Abs(M.d))), DR, DB)) then
+    DrawBorderSide(Borders.Bottom,
+      X, Y + H - Borders.Bottom.Width / 2,
+      X + W, Y + H - Borders.Bottom.Width / 2);
 
   // Left
-  DrawBorderSide(Borders.Left,
-    X + Borders.Left.Width / 2, Y,
-    X + Borders.Left.Width / 2, Y + H);
+  if not (Snap and FillSnappedSide(Borders.Left, DL, DT,
+     DL + Max(1, Round(Borders.Left.Width * SX)), DB)) then
+    DrawBorderSide(Borders.Left,
+      X + Borders.Left.Width / 2, Y,
+      X + Borders.Left.Width / 2, Y + H);
 end;
 
 // ---------------------------------------------------------------------------
