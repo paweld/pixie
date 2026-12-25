@@ -66,6 +66,29 @@ object MainForm: TMainForm
           Caption = 'Save as PDF'
           OnClick = BtnSavePdfClick
         end
+        object CbFontEmbedding: TComboBox
+          Left = 228
+          Height = 24
+          Hint = 'How fonts are embedded in the PDF (TPixiePdfExport.FontEmbedding)'
+          Top = 6
+          Width = 190
+          Align = alLeft
+          BorderSpacing.Left = 4
+          BorderSpacing.Top = 6
+          BorderSpacing.Bottom = 6
+          ItemHeight = 0
+          ItemIndex = 0
+          Items.Strings = (
+            'Fonts: used glyphs only'
+            'Fonts: whole fonts'
+            'Fonts: not embedded'
+          )
+          ParentShowHint = False
+          ShowHint = True
+          Style = csDropDownList
+          TabOrder = 2
+          Text = 'Fonts: used glyphs only'
+        end
         object BtnGo: TButton
           Left = 746
           Height = 24

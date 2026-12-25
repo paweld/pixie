@@ -9,7 +9,7 @@ uses
   {$ifdef windows}Windows,{$endif}
   fphttpclient, opensslsockets,
   Pixie.HtmlView, Pixie.NativeContainer, Pixie.Url,
-  Pixie.Element, Pixie.Document, Pixie.PdfExport,
+  Pixie.Element, Pixie.Document, Pixie.PdfExport, Pixie.Canvas.Pdf,
   Pixie.SvgView, Pixie.PaintBox, Pixie.DrawingCanvas,
   Pixie.MarkdownView,
   Pixie.TagBar, Pixie.TagBar.Base, Pixie.TagBar.Render, Pixie.WebColor,
@@ -20,6 +20,7 @@ type
   TMainForm = class(TForm)
     BtnOpen: TSpeedButton;
     BtnSavePdf: TSpeedButton;
+    CbFontEmbedding: TComboBox;
     BtnGo: TButton;
     UrlEdit: TEdit;
     UrlPanel: TPanel;
@@ -636,6 +637,13 @@ begin
         Pdf.Title := Caption;
         Pdf.BaseUrl := PixieHtmlView.BaseUrl;
         Pdf.OnFetchUrl := @FetchUrl;
+        // Items of CbFontEmbedding follow TPixiePdfFontEmbedding
+        case CbFontEmbedding.ItemIndex of
+          1: Pdf.FontEmbedding := pfeFullFont;
+          2: Pdf.FontEmbedding := pfeNone;
+        else
+          Pdf.FontEmbedding := pfeSubset;
+        end;
         try
           Pdf.SaveToFile(PixieHtmlView.Lines.Text, Dlg.FileName);
           StatusBar.Panels[0].Text := 'PDF saved.';

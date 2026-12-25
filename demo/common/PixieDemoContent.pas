@@ -134,6 +134,20 @@ begin
     '.hover-row:hover { background: #e8f0fe; color: #1a73e8; }' +
     '.focus-input { border: 2px solid #ccc; border-radius: 6px; padding: 4px 8px; background-color: #fff; }' +
     '.focus-input:focus { border-color: #9b59b6; background-color: #f9f0ff; }' +
+    // Fonts loaded from files next to the demo (resources/fonts), resolved
+    // against the base URL; they do not have to be installed in the system
+    '@font-face { font-family: "Indie Flower"; ' +
+      'src: url("fonts/IndieFlower-Regular.ttf") format("truetype"); }' +
+    '@font-face { font-family: "Firjar"; ' +
+      'src: url("fonts/Firjar-Regular.ttf") format("truetype"); }' +
+    '.handwritten { font-family: "Indie Flower", cursive; font-size: 20px; ' +
+      'color: #1f4e79; line-height: 1.4; }' +
+    // Indie Flower has no bold face: the bold of these words is synthetic,
+    // in the view and in the PDF alike (the PDF canvas emboldens too)
+    '.handwritten .accent { color: #c0392b; font-weight: bold; }' +
+    '.font-code { font-family: "Firjar", monospace; font-size: 14px; ' +
+      'background: #f4f4f4; border: 1px solid #ddd; border-radius: 6px; ' +
+      'padding: 10px 14px; color: #333; white-space: pre; }' +
     '</style></head>' +
     '<body style="font-family: Segoe UI, Arial, sans-serif; margin: 16px; color: #222;">' +
 
@@ -582,6 +596,39 @@ begin
         '<textarea rows="4" cols="35" placeholder="Write a comment..."></textarea>' +
       '</div>' +
     '</div>' +
+
+    // ---- Web fonts (@font-face) ----
+    '<h2 style="color: #994422;">Web Fonts (@font-face)</h2>' +
+
+    '<p class="handwritten">This paragraph is set in ' +
+      '<span class="accent">Indie Flower</span>, a font loaded with a CSS ' +
+      '<span class="accent">@font-face</span> rule. Pixie can use external ' +
+      'fonts that are not necessarily installed in the system: the font file ' +
+      'is read from a path relative to the document (or fetched from a URL), ' +
+      'registered for this view only and released when the document is closed.</p>' +
+
+    '<p>To use such a font, declare it with <b>@font-face</b> and refer to its ' +
+      'family name like any other font (this code block is set in <b>Firjar</b>, ' +
+      'also loaded with @font-face):</p>' +
+
+    '<pre class="font-code">' +
+      '@font-face {' + #10 +
+      '  font-family: "Indie Flower";' + #10 +
+      '  src: url("fonts/IndieFlower-Regular.ttf") format("truetype");' + #10 +
+      '}' + #10 +
+      #10 +
+      'p.handwritten {' + #10 +
+      '  font-family: "Indie Flower", cursive;' + #10 +
+      '}</pre>' +
+
+    '<p>When exporting to PDF (<b>TPixiePdfExport.FontEmbedding</b>), you can ' +
+      'choose how fonts are embedded in the file: <b>only the glyphs used</b> ' +
+      'in the document (<code>pfeSubset</code>, the default, gives small files), ' +
+      '<b>whole fonts</b> (<code>pfeFullFont</code>) or <b>no embedding</b> ' +
+      '(<code>pfeNone</code>, the smallest files; the PDF viewer draws the text ' +
+      'with its own copy of the font or a substitute). Fonts loaded with ' +
+      '@font-face are embedded like system fonts, so the PDF uses the same ' +
+      'fonts as the preview.</p>' +
 
     // ---- Footer ----
     '<hr style="border: none; border-top: 1px solid #ccc; margin: 16px 0;">' +
