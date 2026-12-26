@@ -527,11 +527,12 @@ begin
     XRefOffset := Stream.Position;
     WriteAnsi(Stream, 'xref' + #10);
     WriteAnsi(Stream, '0 ' + AnsiString(IntToStr(FObjects.Count + 1)) + #10);
-    // Entry 0: free
-    WriteAnsi(Stream, '0000000000 65535 f '#$0D#$0A);
+    // Entry 0: free. Each entry is 20 bytes: 18 characters and a
+    // two-character end of line (PDF 1.7, 7.5.4)
+    WriteAnsi(Stream, '0000000000 65535 f'#$0D#$0A);
     for I := 0 to Offsets.Count - 1 do
     begin
-      Line := AnsiString(Format('%.10d 00000 n '#$0D#$0A, [Offsets[I]]));
+      Line := AnsiString(Format('%.10d 00000 n'#$0D#$0A, [Offsets[I]]));
       WriteAnsi(Stream, Line);
     end;
 

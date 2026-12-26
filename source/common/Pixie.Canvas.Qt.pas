@@ -26,6 +26,12 @@ type
     MetricsHandle: QFontMetricsH;
     Metrics: TPixieFontMetrics;
     DecorationLine: Integer;
+    // The font of text of emoji presentation (EmojiFont), made when it is
+    // first needed, with the pixel size, weight and style of the font
+    EmojiHandle: QFontH;
+    EmojiMetrics: QFontMetricsH;
+    PixelSize, QtWeight: Integer;
+    Italic: Boolean;
     destructor Destroy; override;
   end;
 
@@ -210,7 +216,8 @@ type
 implementation
 
 uses
-  Pixie.SvgRenderer.Canvas;
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}dynlibs,{$ENDIF}
+  Pixie.SvgRenderer.Canvas, Pixie.Utf8;
 
 const
   CapMap: array[TPixieLineCap] of QtPenCapStyle = (
@@ -253,6 +260,10 @@ end;
 
 destructor TPixieQtFont.Destroy;
 begin
+  if EmojiMetrics <> nil then
+    QFontMetrics_Destroy(EmojiMetrics);
+  if EmojiHandle <> nil then
+    QFont_Destroy(EmojiHandle);
   if MetricsHandle <> nil then
     QFontMetrics_Destroy(MetricsHandle);
   if Handle <> nil then
@@ -1100,18 +1111,21 @@ begin
   FontH := QFont_Create(@WFamily);
 
   // Set pixel size
-  QFont_setPixelSize(FontH, Round(Descr.Size));
+  Info.PixelSize := Round(Descr.Size);
+  QFont_setPixelSize(FontH, Info.PixelSize);
 
   // Set weight (Qt5 and Qt6 use different scales)
   {$IF DEFINED(LCLqt) OR DEFINED(LCLqt5)}
-  QFont_setWeight(FontH, CssWeightToQt5(Descr.Weight));
+  Info.QtWeight := CssWeightToQt5(Descr.Weight);
   {$ENDIF}
   {$IFDEF LCLqt6}
-  QFont_setWeight(FontH, Descr.Weight);
+  Info.QtWeight := Descr.Weight;
   {$ENDIF}
+  QFont_setWeight(FontH, Info.QtWeight);
 
   // Set style
-  QFont_setItalic(FontH, Descr.Style = fstItalic);
+  Info.Italic := Descr.Style = fstItalic;
+  QFont_setItalic(FontH, Info.Italic);
 
   // Set small-caps (Qt synthesises if the font lacks native support)
   if Descr.Variant = fvSmallCaps then
@@ -1177,11 +1191,156 @@ begin
 end;
 {$ENDIF}
 
+// Text of emoji presentation (an emoji, a character of emoji with U+FE0F,
+// an emoji sequence) is drawn in colour with the emoji font, as by Qt 6.9
+// and later, which choose the font of emoji by the emoji segmenter. Older
+// versions take the first font that has the character (the font of the
+// text has many emoji in black and white), so the canvas draws the runs of
+// emoji presentation with the font of the generic family "emoji" itself:
+// the family fontconfig gives for it (the colour emoji font of the
+// system). Qt5 does not resolve the name "emoji" the same way in every
+// process, so the family is asked for by its name. Where there is no
+// fontconfig (Windows, macOS) the text is drawn as before.
+var
+  GQtEmojiRuns: Integer = -1;
+  GQtEmojiFamily: WideString = '';
+
+// The family of the generic family "emoji" of fontconfig; '' if none
+function QtFontconfigEmojiFamily: WideString;
+{$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+const
+  FcMatchPattern = 0;
+var
+  Lib: TLibHandle;
+  FcPatternCreate: function: Pointer; cdecl;
+  FcPatternDestroy: procedure(P: Pointer); cdecl;
+  FcPatternAddString: function(P: Pointer; Obj, S: PAnsiChar): LongInt;
+    cdecl;
+  FcPatternGetString: function(P: Pointer; Obj: PAnsiChar; N: LongInt;
+    out S: PAnsiChar): LongInt; cdecl;
+  FcConfigSubstitute: function(Config, P: Pointer; Kind: LongInt): LongInt;
+    cdecl;
+  FcDefaultSubstitute: procedure(P: Pointer); cdecl;
+  FcFontMatch: function(Config, P: Pointer; out Res: LongInt): Pointer;
+    cdecl;
+  P, R: Pointer;
+  Res: LongInt;
+  S: PAnsiChar;
+begin
+  Result := '';
+  Lib := LoadLibrary('libfontconfig.so.1');
+  if Lib = NilHandle then Exit;
+  try
+    @FcPatternCreate := GetProcedureAddress(Lib, 'FcPatternCreate');
+    @FcPatternDestroy := GetProcedureAddress(Lib, 'FcPatternDestroy');
+    @FcPatternAddString := GetProcedureAddress(Lib, 'FcPatternAddString');
+    @FcPatternGetString := GetProcedureAddress(Lib, 'FcPatternGetString');
+    @FcConfigSubstitute := GetProcedureAddress(Lib, 'FcConfigSubstitute');
+    @FcDefaultSubstitute := GetProcedureAddress(Lib, 'FcDefaultSubstitute');
+    @FcFontMatch := GetProcedureAddress(Lib, 'FcFontMatch');
+    if not Assigned(FcPatternCreate) or not Assigned(FcPatternDestroy) or
+       not Assigned(FcPatternAddString) or not Assigned(FcPatternGetString) or
+       not Assigned(FcConfigSubstitute) or
+       not Assigned(FcDefaultSubstitute) or not Assigned(FcFontMatch) then
+      Exit;
+    P := FcPatternCreate();
+    if P = nil then Exit;
+    FcPatternAddString(P, 'family', 'emoji');
+    // The configuration of the application (Qt's)
+    FcConfigSubstitute(nil, P, FcMatchPattern);
+    FcDefaultSubstitute(P);
+    R := FcFontMatch(nil, P, Res);
+    FcPatternDestroy(P);
+    if R = nil then Exit;
+    if FcPatternGetString(R, 'family', 0, S) = 0 then
+      Result := UTF8Decode(UTF8String(S));
+    FcPatternDestroy(R);
+  finally
+    UnloadLibrary(Lib);
+  end;
+end;
+{$ELSE}
+begin
+  Result := '';
+end;
+{$ENDIF}
+
+function QtEmojiRuns: Boolean;
+{$IFDEF LCLqt6}
+var
+  S: string;
+  Major, Minor, P: Integer;
+{$ENDIF}
+begin
+  if GQtEmojiRuns < 0 then
+  begin
+    GQtEmojiFamily := QtFontconfigEmojiFamily;
+    GQtEmojiRuns := 1;
+    if GQtEmojiFamily = '' then
+      GQtEmojiRuns := 0;
+    {$IFDEF LCLqt6}
+    S := string(QtVersion);
+    P := Pos('.', S);
+    Major := StrToIntDef(Copy(S, 1, P - 1), 6);
+    Delete(S, 1, P);
+    P := Pos('.', S);
+    if P = 0 then
+      P := Length(S) + 1;
+    Minor := StrToIntDef(Copy(S, 1, P - 1), 0);
+    if (Major > 6) or ((Major = 6) and (Minor >= 9)) then
+      GQtEmojiRuns := 0;
+    {$ENDIF}
+  end;
+  Result := GQtEmojiRuns = 1;
+end;
+
+// The font and metrics of the runs of emoji presentation of a font
+function QtEmojiMetrics(Info: TPixieQtFont): QFontMetricsH;
+begin
+  if Info.EmojiHandle = nil then
+  begin
+    Info.EmojiHandle := QFont_Create(@GQtEmojiFamily);
+    QFont_setPixelSize(Info.EmojiHandle, Info.PixelSize);
+    QFont_setWeight(Info.EmojiHandle, Info.QtWeight);
+    QFont_setItalic(Info.EmojiHandle, Info.Italic);
+    Info.EmojiMetrics := QFontMetrics_Create(Info.EmojiHandle);
+  end;
+  Result := Info.EmojiMetrics;
+end;
+
+// The text of a run of emoji presentation as Qt is given it: without
+// U+FE0F, which the emoji font need not have (Noto Color Emoji has not):
+// Qt would take it from another font and so break the sequence (a keycap,
+// a flag of ZWJ) into runs of two fonts
+function QtEmojiText(const Text: string): WideString;
+begin
+  Result := UTF8Decode(StringReplace(Text, #$EF#$B8#$8F, '', [rfReplaceAll]));
+end;
+
+// The end of the run of Text at Index: characters all of emoji
+// presentation or all not
+function QtEmojiRunEnd(const Text: string; Index: Integer;
+  out Emoji: Boolean): Integer;
+var
+  E: Boolean;
+  J: Integer;
+begin
+  Result := EmojiClusterEnd(Text, Index, Emoji);
+  while Result <= Length(Text) do
+  begin
+    J := EmojiClusterEnd(Text, Result, E);
+    if E <> Emoji then Break;
+    Result := J;
+  end;
+end;
+
 function TPixieQtCanvas.DoMeasureText(const Text: string;
   Handle: TPixieFontHandle): TPixiePixel;
 var
   Info: TPixieQtFont;
   WStr: WideString;
+  I, J: Integer;
+  Emoji: Boolean;
 begin
   Result := 0;
   if Handle = 0 then Exit;
@@ -1189,6 +1348,28 @@ begin
   if Info.MetricsHandle = nil then
   begin
     Result := Length(Text) * Info.Metrics.ChWidth;
+    Exit;
+  end;
+
+  if QtEmojiRuns and HasEmojiPresentation(Text) then
+  begin
+    // Each run with its font
+    I := 1;
+    while I <= Length(Text) do
+    begin
+      J := QtEmojiRunEnd(Text, I, Emoji);
+      if Emoji then
+      begin
+        WStr := QtEmojiText(Copy(Text, I, J - I));
+        Result := Result + QFontMetrics_width(QtEmojiMetrics(Info), @WStr);
+      end
+      else
+      begin
+        WStr := UTF8Decode(Copy(Text, I, J - I));
+        Result := Result + QFontMetrics_width(Info.MetricsHandle, @WStr);
+      end;
+      I := J;
+    end;
     Exit;
   end;
 
@@ -1204,6 +1385,8 @@ var
   QC: TQColor;
   WStr: WideString;
   Pt: TQtPointF;
+  I, J: Integer;
+  Emoji: Boolean;
 begin
   if (Handle = 0) or (FPainter = nil) then Exit;
   Info := TPixieQtFont(Handle);
@@ -1215,10 +1398,37 @@ begin
   MakeColor(Color, QC);
   QPainter_setPen(FPainter, @QC);
 
-  WStr := UTF8Decode(Text);
   // QPainter_drawText uses baseline position; Y is box top, so add ascent
   Pt.x := X;
   Pt.y := Y + Info.Metrics.Ascent;
+  if QtEmojiRuns and HasEmojiPresentation(Text) then
+  begin
+    // Each run with its font, on the baseline of the text, one after the
+    // other by their advances (as DoMeasureText)
+    I := 1;
+    while I <= Length(Text) do
+    begin
+      J := QtEmojiRunEnd(Text, I, Emoji);
+      if Emoji then
+      begin
+        WStr := QtEmojiText(Copy(Text, I, J - I));
+        QtEmojiMetrics(Info);
+        QPainter_setFont(FPainter, Info.EmojiHandle);
+        QPainter_drawText(FPainter, PQtPointF(@Pt), @WStr);
+        Pt.x := Pt.x + QFontMetrics_width(Info.EmojiMetrics, @WStr);
+      end
+      else
+      begin
+        WStr := UTF8Decode(Copy(Text, I, J - I));
+        QPainter_setFont(FPainter, Info.Handle);
+        QPainter_drawText(FPainter, PQtPointF(@Pt), @WStr);
+        Pt.x := Pt.x + QFontMetrics_width(Info.MetricsHandle, @WStr);
+      end;
+      I := J;
+    end;
+    Exit;
+  end;
+  WStr := UTF8Decode(Text);
   QPainter_drawText(FPainter, PQtPointF(@Pt), @WStr);
 end;
 

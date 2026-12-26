@@ -109,13 +109,18 @@ const
 // Does NOT recurse into children that have borders or padding, since
 // splitting inside a decorated container would separate the decoration
 // from its content.
+// The border boxes of the items it does not walk into (text, images,
+// decorated or deep blocks) go to LeafTops/LeafBottoms: a break inside one
+// of them would cut it, as when a line taller than its block reaches into
+// the next block and its bottom is a candidate.
 procedure CollectBreakCandidates(Ri: TPixieRenderItem;
-  Candidates: TPixiePageBreakList; Depth: Integer; OffsetY: Single);
+  Candidates, LeafTops, LeafBottoms: TPixiePageBreakList; Depth: Integer;
+  OffsetY: Single);
 var
   I: Integer;
   Children: TPixieRenderItemList;
   Child: TPixieRenderItem;
-  HasDecoration: Boolean;
+  HasDecoration, Walked: Boolean;
 begin
   Children := Ri.GetChildren;
   for I := 0 to Children.Count - 1 do
@@ -132,15 +137,41 @@ begin
     // Recurse into nested blocks for finer break granularity, but
     // skip containers with visible borders or padding — breaking
     // inside those would split the decoration from the content
+    Walked := False;
     if (Depth < MaxBreakDepth) and (Child.GetChildren.Count > 0) then
     begin
       HasDecoration := (Child.BorderTop > 0) or (Child.BorderBottom > 0) or
                        (Child.PaddingTop > 0) or (Child.PaddingBottom > 0);
       if not HasDecoration then
-        CollectBreakCandidates(Child, Candidates, Depth + 1,
-          OffsetY + Child.Pos.Y);
+      begin
+        CollectBreakCandidates(Child, Candidates, LeafTops, LeafBottoms,
+          Depth + 1, OffsetY + Child.Pos.Y);
+        Walked := True;
+      end;
+    end;
+    if not Walked and (Child.Pos.Height > 0) then
+    begin
+      LeafTops.Add(OffsetY + Child.Top + Child.MarginTop);
+      LeafBottoms.Add(OffsetY + Child.Bottom - Child.MarginBottom);
     end;
   end;
+end;
+
+// Whether a break at Y would cut one of the leaf boxes that fit on a page
+// (a taller one is cut wherever the page ends)
+function CutsLeaf(Y: Single; LeafTops, LeafBottoms: TPixiePageBreakList;
+  PageHeight: Single): Boolean;
+const
+  // Edges that meet within this are not cut
+  Eps = 0.01;
+var
+  I: Integer;
+begin
+  for I := 0 to LeafTops.Count - 1 do
+    if (LeafTops[I] + Eps < Y) and (Y < LeafBottoms[I] - Eps) and
+       (LeafBottoms[I] - LeafTops[I] <= PageHeight) then
+      Exit(True);
+  Result := False;
 end;
 
 // Bottom of the lowest border box with content, walking the render tree
@@ -199,12 +230,12 @@ end;
 // page height, compute the Y offset where each page should start.
 // Break candidates are tops and bottoms of block elements; the largest
 // candidate <= IdealBreak is chosen so content is not split.
-procedure ComputePageBreaks(Candidates: TPixiePageBreakList;
-  ContentHeightPx, TotalHeightPx: Single;
+procedure ComputePageBreaks(Candidates, LeafTops,
+  LeafBottoms: TPixiePageBreakList; ContentHeightPx, TotalHeightPx: Single;
   PageStarts: TPixiePageBreakList);
 var
   I: Integer;
-  PageStart, IdealBreak, SafeBreak: Single;
+  PageStart, IdealBreak, SafeBreak, FirstBreak: Single;
 begin
   // First page always starts at 0
   PageStart := 0;
@@ -214,21 +245,41 @@ begin
   begin
     IdealBreak := PageStart + ContentHeightPx;
 
-    // Find the largest candidate <= IdealBreak.
+    // Find the largest candidate <= IdealBreak that cuts no leaf box.
+    // When every candidate on the page cuts one, the largest one, as there
+    // is no better place.
     SafeBreak := IdealBreak;
+    FirstBreak := -1;
     for I := Candidates.Count - 1 downto 0 do
     begin
+      if Candidates[I] <= PageStart then
+        Break;
       if Candidates[I] <= IdealBreak then
       begin
-        SafeBreak := Candidates[I];
-        Break;
+        if FirstBreak < 0 then
+          FirstBreak := Candidates[I];
+        if not CutsLeaf(Candidates[I], LeafTops, LeafBottoms,
+           ContentHeightPx) then
+        begin
+          SafeBreak := Candidates[I];
+          Break;
+        end;
       end;
     end;
+    if (SafeBreak = IdealBreak) and (FirstBreak >= 0) then
+      SafeBreak := FirstBreak;
 
     // Guard: if no safe break found (single item taller than page),
     // fall back to the ideal break to avoid infinite loop
     if SafeBreak <= PageStart then
       SafeBreak := IdealBreak;
+
+    // A whole CSS pixel, as the view draws the document from 0: elements
+    // round their edges where they are drawn (TPixiePosition.DoRound), so
+    // a page offset with a fraction would round them otherwise than the
+    // view does, a pixel up or down
+    if Round(SafeBreak) > PageStart then
+      SafeBreak := Round(SafeBreak);
 
     PageStart := SafeBreak;
     PageStarts.Add(PageStart);
@@ -299,8 +350,8 @@ var
   ClipPos: TPixiePosition;
   ClipRadius: TPixieBorderRadiuses;
   MarginXPx, MarginYPx: Single;
-  PageStart, PageClipH: Single;
-  Bottoms, PageStarts: TPixiePageBreakList;
+  PageStart, PageClipH, OriginX, OriginY: Single;
+  Bottoms, PageStarts, LeafTops, LeafBottoms: TPixiePageBreakList;
   RootRi: TPixieRenderItem;
 
   procedure SaveSvgToStream;
@@ -388,6 +439,10 @@ begin
   ContentHeightPx := ContentHeightPt * 96.0 / 72.0;
   MarginXPx := FMargins.Left * 96.0 / 72.0;
   MarginYPx := FMargins.Top * 96.0 / 72.0;
+  // The document is drawn from whole CSS pixels, like the view, so that its
+  // elements round where the view rounds them
+  OriginX := Round(MarginXPx);
+  OriginY := Round(MarginYPx);
 
   FontCache := TPixieTrueTypeFontCache.Create([doOwnsValues]);
   Writer := TPixiePdfWriter.Create;
@@ -423,6 +478,8 @@ begin
           // Compute smart page breaks
           Bottoms := TPixiePageBreakList.Create;
           PageStarts := TPixiePageBreakList.Create;
+          LeafTops := TPixiePageBreakList.Create;
+          LeafBottoms := TPixiePageBreakList.Create;
           try
             // Pages are needed only down to the last content: below it
             // there are only bottom margins, and a page that starts there
@@ -440,11 +497,12 @@ begin
             begin
               // Walk render tree to find safe break points
               if RootRi <> nil then
-                CollectBreakCandidates(RootRi, Bottoms, 0, 0);
+                CollectBreakCandidates(RootRi, Bottoms, LeafTops,
+                  LeafBottoms, 0, 0);
 
               SortFloatList(Bottoms);
-              ComputePageBreaks(Bottoms, ContentHeightPx,
-                ContentEndPx, PageStarts);
+              ComputePageBreaks(Bottoms, LeafTops, LeafBottoms,
+                ContentHeightPx, ContentEndPx, PageStarts);
             end
             else
               PageStarts.Add(0);
@@ -457,9 +515,10 @@ begin
               PageStart := PageStarts[PageIdx];
 
               // Clip height: distance to next page start, or remaining content
+              // Up to the next page: with whole-pixel page starts this may
+              // be up to half a pixel more than the content height
               if PageIdx + 1 < PageStarts.Count then
-                PageClipH := Min(ContentHeightPx,
-                  PageStarts[PageIdx + 1] - PageStart)
+                PageClipH := PageStarts[PageIdx + 1] - PageStart
               else
                 PageClipH := Min(ContentHeightPx,
                   TotalHeightPx - PageStart);
@@ -468,17 +527,23 @@ begin
 
               // Clip to content area
               ClipPos := TPixiePosition.Create(
-                MarginXPx, MarginYPx,
+                OriginX, OriginY,
                 ContentWidthPx, PageClipH);
               Canvas.SetClipRect(ClipPos, ClipRadius);
 
+              // Text that only touches the page is clipped away: kept out
+              // of the text, it is not found twice, on two pages
+              Canvas.SetTextBand(OriginY, OriginY + PageClipH);
+
               // Draw with offset: margin + page scroll
-              Doc.Draw(0, MarginXPx, MarginYPx - PageStart, @ClipPos);
+              Doc.Draw(0, OriginX, OriginY - PageStart, @ClipPos);
 
               Canvas.RestoreState;
               Canvas.EndPage;
             end;
           finally
+            LeafBottoms.Free;
+            LeafTops.Free;
             PageStarts.Free;
             Bottoms.Free;
           end;

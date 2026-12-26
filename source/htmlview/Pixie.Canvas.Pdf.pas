@@ -34,6 +34,17 @@ type
   TPixieCodepointIndexMap = TDictionary<UInt32, Integer>;
   TPixiePdfObjectRefList = TList<TPixiePdfObject>;
 
+  // A colour glyph of layers (COLR) the view draws in colour: a form
+  // XObject in units of the font, drawn at the glyph, that paints with
+  // glyphs of the embedded font (Info: its name and object in the
+  // XObjects of the pages). ColorDependent: a marker of a glyph whose
+  // forms depend on the colour of the text.
+  TPixiePdfColorGlyph = class
+    Info: TObject;
+    Obj: TPixiePdfObject;
+    ColorDependent: Boolean;
+  end;
+
   { TPixiePdfFontFace }
 
   // One embedded font per font file: every size of it shares the PDF font
@@ -53,6 +64,19 @@ type
     Chars: TPixieUInt32List;            // code index -> codepoint
     CharCodes: TPixieCodepointIndexMap; // codepoint -> code index
     PageObjIds: TPixieIntegerList;      // font object id of each code page
+    // A font of colour bitmap glyphs (Noto Color Emoji): written as Type 3
+    // fonts of one-byte codes (code pages as above) whose glyphs draw the
+    // PNG images of the font, as the view draws them
+    Bitmaps: Boolean;
+    // Colour glyphs of layers drawn in colour, as the view draws them;
+    // ColorGlyphs: of each glyph drawn, nil if it is not one
+    Colr: Boolean;
+    ColorGlyphs: TObjectDictionary<UInt64, TPixiePdfColorGlyph>;
+    // The forms of its colour glyphs and the resources they share
+    ColrForms: TPixiePdfObjectRefList;
+    ColrStates: TDictionary<AnsiString, AnsiString>;
+    ColrExtGState, ColrShading, ColrXObject: AnsiString;
+    ColrNames: Integer;
     constructor Create;
     destructor Destroy; override;
   end;
@@ -75,6 +99,25 @@ type
 
   { TPixiePdfFontInfo }
 
+  TPixiePdfFontInfo = class;
+
+  // A glyph of a text shaped by the text system of the view: the glyph of
+  // a font, at X, Y from the start of the text on the baseline (pixels,
+  // Y down)
+  TPixiePdfShapedGlyph = record
+    Font: TPixiePdfFontInfo;
+    Glyph: UInt16;
+    X, Y: Single;
+  end;
+
+  // An emoji sequence (or another cluster of characters) as the view
+  // draws it: its glyphs and advance; Valid False: drawn by its characters
+  TPixiePdfShaped = class
+    Valid: Boolean;
+    Width: Single;
+    Glyphs: TArray<TPixiePdfShapedGlyph>;
+  end;
+
   TPixiePdfFontInfo = class
     TtFont: TPixieTrueTypeFont;
     Face: TPixiePdfFontFace;
@@ -94,6 +137,19 @@ type
     // Weight and style asked for (font fallback asks with them)
     Weight: Integer;
     Italic: Boolean;
+    // The font of each character drawn with this font (FontForChar): the
+    // character and its variation selector (high 32 bits)
+    CharFonts: TDictionary<UInt64, TPixiePdfFontInfo>;
+    // Ascent of the face in a run of text of the view (GTK: Pango), in
+    // pixels: the baseline of a text whose faces are this font
+    RunAscent: Single;
+    // A font of the font fallback of the text, made with the metrics of
+    // its file: not a font the view makes for its family
+    Fallback: Boolean;
+    // The emoji sequences of the texts of this font, as the view draws
+    // them (ShapedSequence)
+    Sequences: TObjectDictionary<string, TPixiePdfShaped>;
+    destructor Destroy; override;
   end;
 
   // Synthetic bold and oblique of a face as the view shows it; Matched:
@@ -102,6 +158,8 @@ type
     Matched: Boolean;
     Bold: Boolean;
     Oblique: Boolean;
+    // Ascent of the face in the view, in ems; 0 if not known
+    Ascent: Single;
   end;
 
   TPixiePdfFontInfoList = TObjectList<TPixiePdfFontInfo>;
@@ -175,6 +233,12 @@ type
     FLinks: TPixiePdfLinkInfoList;
     FLinkTargets: TPixiePdfLinkTargetMap;
     FCreateLinks: Boolean;
+    // Rows of the page where text is drawn (SetTextBand), and the save
+    // levels that tell whether a matrix moved the coordinates away from
+    // the page's
+    FTextBandTop, FTextBandBottom: Single;
+    FHasTextBand: Boolean;
+    FStateLevel, FMatrixLevel: Integer;
 
     procedure Emit(const S: AnsiString);
     procedure EmitLn(const S: AnsiString);
@@ -186,12 +250,13 @@ type
       const R: TPixieBorderRadiuses);
     function FindInstalledFont(const Family: string;
       Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
-    function FontFromFile(const Path: string;
-      FaceIndex: Integer): TPixieTrueTypeFont;
+    function FontFromFile(const Path: string; FaceIndex: Integer;
+      const Variation: string): TPixieTrueTypeFont;
+    function MatchedFont(const M: TPixieFontMatch): TPixieTrueTypeFont;
     function FindOrCreateFont(const Family: string;
       Weight: Integer; Italic: Boolean): TPixieTrueTypeFont; overload;
     function FindOrCreateFont(const Family: string;
-      Weight: Integer; Italic: Boolean;
+      Weight: Integer; Italic: Boolean; Size: Single;
       out Sim: TPixiePdfFontSim): TPixieTrueTypeFont; overload;
     function AllocFontName: AnsiString;
     function FindOrCreateFace(TtFont: TPixieTrueTypeFont): TPixiePdfFontFace;
@@ -203,8 +268,25 @@ type
     procedure EmitBezierEllipse(CX, CY, RX, RY: Single);
     procedure RegisterFontUsedGlyph(Info: TPixiePdfFontInfo;
       GlyphId: UInt16; Codepoint: UInt32);
+    function NewFallbackInfo(Primary: TPixiePdfFontInfo;
+      TtFont: TPixieTrueTypeFont; const Family: string; ASize: Single;
+      Bold, Oblique: Boolean): TPixiePdfFontInfo;
+    function FontInfoForMatch(Primary: TPixiePdfFontInfo;
+      const M: TPixieFontMatch; FbScale: Single): TPixiePdfFontInfo;
+    function ShapedSequence(Info: TPixiePdfFontInfo;
+      const Text: string; Start: Integer; var Next: Integer): TPixiePdfShaped;
+    procedure EmitTextRun(RunFont: TPixiePdfFontInfo; RunPage: Integer;
+      const Hex: AnsiString; RunStartX, BaselineY: Single;
+      const Color: TPixieWebColor);
+    procedure DrawShaped(Sh: TPixiePdfShaped; const Text: string;
+      X, BaselineY: Single; const Color: TPixieWebColor);
     function FindFallbackFontInfo(Primary: TPixiePdfFontInfo;
-      Codepoint: UInt32): TPixiePdfFontInfo;
+      Codepoint: UInt32; Selector: UInt32 = 0): TPixiePdfFontInfo;
+    procedure FaceSimulations(TtFont: TPixieTrueTypeFont;
+      const Sim: TPixiePdfFontSim; Weight: Integer; Italic: Boolean;
+      Size: Single; out Bold, Oblique: Boolean);
+    function FontForChar(Info: TPixiePdfFontInfo;
+      Codepoint, Next: UInt32): TPixiePdfFontInfo;
     function BuildType2Function(const C0, C1: TPixieWebColor): TPixiePdfObject;
     function BuildColorFunction(
       ColorPoints: TPixieColorPointList): TPixiePdfObject;
@@ -212,6 +294,16 @@ type
       const Radius: TPixieBorderRadiuses);
     procedure BuildFontObjects(Face: TPixiePdfFontFace);
     procedure BuildSimpleFontObjects(Face: TPixiePdfFontFace);
+    {$IFDEF FPC}
+    procedure BuildBitmapFontObjects(Face: TPixiePdfFontFace);
+    function FaceEmbedded(Face: TPixiePdfFontFace): Boolean;
+    function ColorGlyph(Font: TPixiePdfFontInfo; GlyphId: UInt16;
+      Fg: TPixieWebColor): TPixiePdfColorGlyph;
+    procedure DrawColorGlyph(Font: TPixiePdfFontInfo;
+      CG: TPixiePdfColorGlyph; GlyphId: UInt16; X, BaselineY: Single;
+      const Fg: TPixieWebColor);
+    procedure BuildColorGlyphs(Face: TPixiePdfFontFace);
+    {$ENDIF}
     procedure FinalizeFonts;
     procedure FinalizeLinks;
     procedure FinalizePageResources;
@@ -226,6 +318,10 @@ type
     // Page management
     procedure BeginPage(PageWidth, PageHeight: Single);
     procedure EndPage;
+    // Text whose box lies wholly above Top or below Bottom (CSS px), or only
+    // touches them, is not drawn: clipped away, it would still be found in
+    // the text of the page. Until the next page.
+    procedure SetTextBand(Top, Bottom: Single);
 
     // --- TPixieCanvas overrides ---
 
@@ -347,6 +443,9 @@ uses
 const
   // Bezier kappa for circle approximation
   Kappa: Single = 0.5522847498;
+  // A code of a Type 3 font of colour bitmaps for a glyph no character
+  // maps to (the glyph of an emoji sequence): this bit and the glyph ID
+  PdfGlyphCode = UInt32($80000000);
 
 // ---------------------------------------------------------------------------
 // TPixiePdfFontFace
@@ -359,10 +458,15 @@ begin
   Chars := TPixieUInt32List.Create;
   CharCodes := TPixieCodepointIndexMap.Create;
   PageObjIds := TPixieIntegerList.Create;
+  ColrForms := TPixiePdfObjectRefList.Create;
+  ColrStates := TDictionary<AnsiString, AnsiString>.Create;
 end;
 
 destructor TPixiePdfFontFace.Destroy;
 begin
+  ColorGlyphs.Free;
+  ColrStates.Free;
+  ColrForms.Free;
   PageObjIds.Free;
   CharCodes.Free;
   Chars.Free;
@@ -623,18 +727,24 @@ begin
   end;
 end;
 
-// A face of a font file, kept in the font cache by file and face
-function TPixiePdfCanvas.FontFromFile(const Path: string;
-  FaceIndex: Integer): TPixieTrueTypeFont;
+// A face of a font file (Variation: the instance of a variable font), kept
+// in the font cache by file, face and instance
+function TPixiePdfCanvas.FontFromFile(const Path: string; FaceIndex: Integer;
+  const Variation: string): TPixieTrueTypeFont;
 var
   Key: string;
 begin
-  Key := 'file:' + LowerCase(Path) + '|' + IntToStr(FaceIndex);
+  Key := 'file:' + LowerCase(Path) + '|' + IntToStr(FaceIndex) + '|' +
+    Variation;
   if FFontCache.TryGetValue(Key, Result) then
     Exit;
   Result := TPixieTrueTypeFont.Create;
   if Result.LoadFromFile(Path, FaceIndex) then
-    FFontCache.Add(Key, Result)
+  begin
+    if Variation <> '' then
+      Result.SetVariation(Variation);
+    FFontCache.Add(Key, Result);
+  end
   else
   begin
     Result.Free;
@@ -642,16 +752,51 @@ begin
   end;
 end;
 
+// The font of a match of the font matcher: a font of the document or of
+// the system, the instance the view draws of a variable font
+function TPixiePdfCanvas.MatchedFont(
+  const M: TPixieFontMatch): TPixieTrueTypeFont;
+var
+  I: Integer;
+  Key: string;
+  Data: TBytes;
+  Stream: TBytesStream;
+begin
+  Result := nil;
+  if M.MemoryFont = 0 then
+    Exit(FontFromFile(M.Path, M.FaceIndex, M.Variation));
+  I := Integer(M.MemoryFont) - 1;
+  if (I < 0) or (I >= FInstalledFonts.Count) then Exit;
+  Result := FInstalledFonts[I].TtFont;
+  if M.Variation = '' then Exit;
+  Key := 'mem:' + IntToStr(I) + '|' + M.Variation;
+  if FFontCache.TryGetValue(Key, Result) then Exit;
+  Data := FInstalledFonts[I].TtFont.GetFullData;
+  Result := TPixieTrueTypeFont.Create;
+  Stream := TBytesStream.Create(Data);
+  try
+    if not Result.LoadFromStream(Stream) then
+    begin
+      FreeAndNil(Result);
+      Exit(FInstalledFonts[I].TtFont);
+    end;
+  finally
+    Stream.Free;
+  end;
+  Result.SetVariation(M.Variation);
+  FFontCache.Add(Key, Result);
+end;
+
 function TPixiePdfCanvas.FindOrCreateFont(const Family: string;
   Weight: Integer; Italic: Boolean): TPixieTrueTypeFont;
 var
   Sim: TPixiePdfFontSim;
 begin
-  Result := FindOrCreateFont(Family, Weight, Italic, Sim);
+  Result := FindOrCreateFont(Family, Weight, Italic, 0, Sim);
 end;
 
 function TPixiePdfCanvas.FindOrCreateFont(const Family: string;
-  Weight: Integer; Italic: Boolean;
+  Weight: Integer; Italic: Boolean; Size: Single;
   out Sim: TPixiePdfFontSim): TPixieTrueTypeFont;
 var
   Key, FilePath: string;
@@ -661,25 +806,21 @@ begin
   Sim.Matched := False;
   Sim.Bold := False;
   Sim.Oblique := False;
+  Sim.Ascent := 0;
 
   // The face the view uses (Windows: DirectWrite, as the D2D canvas):
   // the same file and face, and the same simulations
-  if FMatcher.Available and FMatcher.Match(Family, Weight, Italic, M) then
+  if FMatcher.Available and FMatcher.Match(Family, Weight, Italic, M,
+    Size) then
   begin
-    Result := nil;
-    if M.MemoryFont <> 0 then
-    begin
-      I := Integer(M.MemoryFont) - 1;
-      if (I >= 0) and (I < FInstalledFonts.Count) then
-        Result := FInstalledFonts[I].TtFont;
-    end
-    else
-      Result := FontFromFile(M.Path, M.FaceIndex);
+    Result := MatchedFont(M);
     if Result <> nil then
     begin
-      Sim.Matched := True;
+      // RuleSimulations: the face only, CreateFont applies the rules
+      Sim.Matched := not M.RuleSimulations;
       Sim.Bold := M.SimulatedBold;
       Sim.Oblique := M.SimulatedOblique;
+      Sim.Ascent := M.Ascent;
       Exit;
     end;
   end;
@@ -740,6 +881,18 @@ begin
   Result := TPixiePdfFontFace.Create;
   Result.TtFont := TtFont;
   Result.PdfName := AllocFontName;
+  // Colour bitmaps: drawn by FreeType (GTK, Qt) and Core Text in place of
+  // the outlines; the D2D canvas draws text without colour fonts, so the
+  // outlines of a font that has them
+  {$IFDEF FPC}
+  {$IFDEF MSWINDOWS}
+  Result.Bitmaps := TtFont.IsBitmapOnly;
+  {$ELSE}
+  Result.Bitmaps := TtFont.HasColorBitmaps;
+  {$ENDIF}
+  {$ENDIF}
+  Result.Colr := not Result.Bitmaps and TtFont.HasColr and
+    (FMatcher.ColorGlyphs >= 0);
   FFaces.Add(Result);
 end;
 
@@ -878,12 +1031,111 @@ end;
 procedure TPixiePdfCanvas.RegisterFontUsedGlyph(Info: TPixiePdfFontInfo;
   GlyphId: UInt16; Codepoint: UInt32);
 begin
+  // Codepoint 0: a glyph of the layers of a colour glyph, without text
   if not Info.Face.UsedGlyphs.ContainsKey(GlyphId) then
-    Info.Face.UsedGlyphs.Add(GlyphId, Codepoint);
+    Info.Face.UsedGlyphs.Add(GlyphId, Codepoint)
+  else if (Codepoint <> 0) and (Info.Face.UsedGlyphs[GlyphId] = 0) then
+    Info.Face.UsedGlyphs[GlyphId] := Codepoint;
+end;
+
+// Below, with the rules of the platforms
+function PdfSyntheticBold(Weight: Integer; TtFont: TPixieTrueTypeFont;
+  Size: Single; FromFontFace: Boolean): Boolean; forward;
+function PdfSyntheticOblique(Italic: Boolean;
+  TtFont: TPixieTrueTypeFont): Boolean; forward;
+
+// A font of the font fallback: the face at the size, with the metrics of
+// its file
+function TPixiePdfCanvas.NewFallbackInfo(Primary: TPixiePdfFontInfo;
+  TtFont: TPixieTrueTypeFont; const Family: string; ASize: Single;
+  Bold, Oblique: Boolean): TPixiePdfFontInfo;
+var
+  Scale: Single;
+  SpaceGlyph: UInt16;
+begin
+  Result := TPixiePdfFontInfo.Create;
+  Result.TtFont := TtFont;
+  Result.FamilyName := Family;
+  Result.Fallback := True;
+  Result.FontSize := ASize;
+  Result.DecorationLine := Primary.DecorationLine;
+  Result.SyntheticBold := Bold;
+  Result.SyntheticOblique := Oblique;
+  Result.Weight := Primary.Weight;
+  Result.Italic := Primary.Italic;
+  {$IFDEF MSWINDOWS}
+  if Bold then
+    Result.BoldAdvance := Round(TtFont.UnitsPerEm / 50) *
+      (ASize / TtFont.UnitsPerEm);
+  {$ENDIF}
+  Result.Face := FindOrCreateFace(TtFont);
+
+  Scale := ASize / TtFont.UnitsPerEm;
+  Result.Metrics := Primary.Metrics;
+  Result.Metrics.Ascent := TtFont.Ascent * Scale;
+  Result.RunAscent := Result.Metrics.Ascent;
+  Result.Metrics.Descent := Abs(TtFont.Descent) * Scale;
+  Result.Metrics.Height := Result.Metrics.Ascent + Result.Metrics.Descent;
+  if TtFont.XHeight > 0 then
+    Result.Metrics.XHeight := TtFont.XHeight * Scale
+  else
+    Result.Metrics.XHeight := Result.Metrics.Ascent * 0.53;
+  SpaceGlyph := TtFont.CharToGlyph(Ord('0'));
+  if SpaceGlyph <> 0 then
+    Result.Metrics.ChWidth := TtFont.GetGlyphWidth(SpaceGlyph) * Scale
+  else
+    Result.Metrics.ChWidth := ASize * 0.5;
+  FFonts.Add(Result);
+end;
+
+// The font of a face the view takes for characters of a text of the font
+// Primary (font fallback, emoji presentation), drawn at its size times
+// FbScale, with its simulations; Primary itself for its own face
+function TPixiePdfCanvas.FontInfoForMatch(Primary: TPixiePdfFontInfo;
+  const M: TPixieFontMatch; FbScale: Single): TPixiePdfFontInfo;
+var
+  I: Integer;
+  TtFont: TPixieTrueTypeFont;
+  Size: Single;
+  Bold, Oblique: Boolean;
+begin
+  Result := nil;
+  TtFont := MatchedFont(M);
+  if TtFont = nil then Exit;
+  if (TtFont = Primary.TtFont) and (Abs(FbScale - 1) < 0.001) then
+    Exit(Primary);
+  Size := Primary.FontSize * FbScale;
+  if M.RuleSimulations then
+  begin
+    // Qt: the view asks the fallback face with the weight and style of
+    // the text, with the same rules as for the face of the text
+    Bold := PdfSyntheticBold(Primary.Weight, TtFont, Size,
+      M.MemoryFont <> 0);
+    Oblique := PdfSyntheticOblique(Primary.Italic, TtFont);
+  end
+  else
+  begin
+    Bold := M.SimulatedBold;
+    Oblique := M.SimulatedOblique;
+  end;
+  for I := 0 to FFonts.Count - 1 do
+  begin
+    Result := FFonts[I];
+    if (Result.TtFont = TtFont) and
+       (Abs(Result.FontSize - Size) < 0.01) and
+       (Result.SyntheticBold = Bold) and
+       (Result.SyntheticOblique = Oblique) and
+       (Result.DecorationLine = Primary.DecorationLine) then
+      Exit;
+  end;
+  Result := NewFallbackInfo(Primary, TtFont, TtFont.FamilyName, Size, Bold,
+    Oblique);
+  if M.Ascent > 0 then
+    Result.RunAscent := M.Ascent * Size;
 end;
 
 function TPixiePdfCanvas.FindFallbackFontInfo(Primary: TPixiePdfFontInfo;
-  Codepoint: UInt32): TPixiePdfFontInfo;
+  Codepoint: UInt32; Selector: UInt32): TPixiePdfFontInfo;
 const
   FallbackFamilies: array[0..8] of string = (
     {$IFDEF MSWINDOWS}
@@ -925,47 +1177,7 @@ var
   GlyphId: UInt16;
   TtFont: TPixieTrueTypeFont;
   M: TPixieFontMatch;
-  FbScale, Size: Single;
-
-  function MakeInfo(const Family: string; ASize: Single;
-    Bold, Oblique: Boolean): TPixiePdfFontInfo;
-  var
-    Scale: Single;
-    SpaceGlyph: UInt16;
-  begin
-    Result := TPixiePdfFontInfo.Create;
-    Result.TtFont := TtFont;
-    Result.FamilyName := Family;
-    Result.FontSize := ASize;
-    Result.DecorationLine := Primary.DecorationLine;
-    Result.SyntheticBold := Bold;
-    Result.SyntheticOblique := Oblique;
-    Result.Weight := Primary.Weight;
-    Result.Italic := Primary.Italic;
-    {$IFDEF MSWINDOWS}
-    if Bold then
-      Result.BoldAdvance := Round(TtFont.UnitsPerEm / 50) *
-        (ASize / TtFont.UnitsPerEm);
-    {$ENDIF}
-    Result.Face := FindOrCreateFace(TtFont);
-
-    Scale := ASize / TtFont.UnitsPerEm;
-    Result.Metrics := Primary.Metrics;
-    Result.Metrics.Ascent := TtFont.Ascent * Scale;
-    Result.Metrics.Descent := Abs(TtFont.Descent) * Scale;
-    Result.Metrics.Height := Result.Metrics.Ascent + Result.Metrics.Descent;
-    if TtFont.XHeight > 0 then
-      Result.Metrics.XHeight := TtFont.XHeight * Scale
-    else
-      Result.Metrics.XHeight := Result.Metrics.Ascent * 0.53;
-    SpaceGlyph := TtFont.CharToGlyph(Ord('0'));
-    if SpaceGlyph <> 0 then
-      Result.Metrics.ChWidth := TtFont.GetGlyphWidth(SpaceGlyph) * Scale
-    else
-      Result.Metrics.ChWidth := ASize * 0.5;
-    FFonts.Add(Result);
-  end;
-
+  FbScale: Single;
 begin
   // The font the view falls back to (Windows: the system font fallback of
   // DirectWrite, as the text layouts of the D2D canvas), with its
@@ -974,31 +1186,15 @@ begin
   begin
     Result := nil;
     if not FMatcher.MatchFallback(Primary.FamilyName, Primary.Weight,
-      Primary.Italic, Codepoint, M, FbScale) then Exit;
-    TtFont := nil;
-    if M.MemoryFont <> 0 then
-    begin
-      I := Integer(M.MemoryFont) - 1;
-      if (I >= 0) and (I < FInstalledFonts.Count) then
-        TtFont := FInstalledFonts[I].TtFont;
-    end
-    else
-      TtFont := FontFromFile(M.Path, M.FaceIndex);
-    if (TtFont = nil) or (TtFont = Primary.TtFont) or
-       (TtFont.CharToGlyph(Codepoint) = 0) then Exit;
-    Size := Primary.FontSize * FbScale;
-    for I := 0 to FFonts.Count - 1 do
-    begin
-      Result := FFonts[I];
-      if (Result.TtFont = TtFont) and
-         (Abs(Result.FontSize - Size) < 0.01) and
-         (Result.SyntheticBold = M.SimulatedBold) and
-         (Result.SyntheticOblique = M.SimulatedOblique) and
-         (Result.DecorationLine = Primary.DecorationLine) then
-        Exit;
-    end;
-    Result := MakeInfo(TtFont.FamilyName, Size, M.SimulatedBold,
-      M.SimulatedOblique);
+      Primary.Italic, Codepoint, M, FbScale, Selector,
+      Primary.FontSize) then Exit;
+    TtFont := MatchedFont(M);
+    // The face of the text, unless the view draws it at another size
+    // (Qt: a face of colour bitmaps, see TPixieFontMatcher.MatchFallback)
+    if (TtFont = nil) or (TtFont.CharToGlyph(Codepoint) = 0) or
+       ((TtFont = Primary.TtFont) and (Abs(FbScale - 1) < 0.001)) then
+      Exit;
+    Result := FontInfoForMatch(Primary, M, FbScale);
     Exit;
   end;
 
@@ -1026,8 +1222,8 @@ begin
       if (GlyphId <> 0) and TtFont.HasGlyphOutline(GlyphId) then
       begin
         // Create a new TPixiePdfFontInfo for this fallback
-        Result := MakeInfo(FallbackFamilies[J], Primary.FontSize, False,
-          False);
+        Result := NewFallbackInfo(Primary, TtFont, FallbackFamilies[J],
+          Primary.FontSize, False, False);
         Exit;
       end;
     end;
@@ -1042,6 +1238,93 @@ end;
 
 // Encode a Unicode codepoint as a hex string in UTF-16BE for ToUnicode CMap.
 // BMP codepoints produce 4 hex digits; supplementary plane produces 8 (surrogate pair).
+// Variation selectors are default ignorable: the text systems of the views
+// (HarfBuzz, DirectWrite, Core Text) draw nothing for them and give them
+// no advance
+function IsVariationSelector(Cp: UInt32): Boolean;
+begin
+  Result := ((Cp >= $FE00) and (Cp <= $FE0F)) or
+    ((Cp >= $E0100) and (Cp <= $E01EF));
+end;
+
+// The character of Text at byte I, 0 at the end
+function PeekUtf8Char(const Text: string; I: Integer): UInt32;
+begin
+  if I > Length(Text) then
+    Result := 0
+  else
+    Result := ReadUtf8Char(Text, I);
+end;
+
+destructor TPixiePdfFontInfo.Destroy;
+begin
+  Sequences.Free;
+  CharFonts.Free;
+  inherited Destroy;
+end;
+
+// Synthetic bold and oblique of the face of a font: as the text system of
+// the view decided them, else by the rules of the view of this platform
+procedure TPixiePdfCanvas.FaceSimulations(TtFont: TPixieTrueTypeFont;
+  const Sim: TPixiePdfFontSim; Weight: Integer; Italic: Boolean;
+  Size: Single; out Bold, Oblique: Boolean);
+var
+  I: Integer;
+  FromFontFace: Boolean;
+begin
+  if Sim.Matched then
+  begin
+    Bold := Sim.Bold;
+    Oblique := Sim.Oblique;
+    Exit;
+  end;
+  FromFontFace := False;
+  for I := 0 to FInstalledFonts.Count - 1 do
+    if FInstalledFonts[I].TtFont = TtFont then
+    begin
+      FromFontFace := True;
+      Break;
+    end;
+  Bold := PdfSyntheticBold(Weight, TtFont, Size, FromFontFace);
+  Oblique := PdfSyntheticOblique(Italic, TtFont);
+end;
+
+// The font of a character: the font of the text, else the font the view
+// falls back to. A character followed by U+FE0F (emoji presentation) gets
+// the font the view gives the emoji sequence, even if the font of the text
+// has it (the view draws a heart with U+FE0F in colour, not in DejaVu)
+function TPixiePdfCanvas.FontForChar(Info: TPixiePdfFontInfo;
+  Codepoint, Next: UInt32): TPixiePdfFontInfo;
+var
+  Selector: UInt32;
+  Key: UInt64;
+begin
+  if not FMatcher.Available then
+  begin
+    if Info.TtFont.CharToGlyph(Codepoint) <> 0 then
+      Exit(Info);
+    Result := FindFallbackFontInfo(Info, Codepoint);
+    if Result = nil then
+      Result := Info;
+    Exit;
+  end;
+  // The text system of the view is asked for each character, also one the
+  // font of the text has: it can take another font for it (Pango takes a
+  // colour emoji font for an emoji, whatever font of the family has it)
+  Selector := 0;
+  if (Next = $FE0E) or (Next = $FE0F) then
+    Selector := Next;
+  Key := UInt64(Codepoint) or (UInt64(Selector) shl 32);
+  if Info.CharFonts = nil then
+    Info.CharFonts := TDictionary<UInt64, TPixiePdfFontInfo>.Create
+  else if Info.CharFonts.TryGetValue(Key, Result) then
+    Exit;
+  Result := FindFallbackFontInfo(Info, Codepoint, Selector);
+  if Result = nil then
+    Result := Info;
+  Info.CharFonts.Add(Key, Result);
+end;
+
 function CodepointToUtf16Hex(Cp: UInt32): AnsiString;
 var
   Hi, Lo: UInt16;
@@ -1053,6 +1336,177 @@ begin
     Lo := UInt16(((Cp - $10000) and $3FF) + $DC00);
     Result := AnsiString(IntToHex(Hi, 4) + IntToHex(Lo, 4));
   end;
+end;
+
+// The end (the byte after it) of an emoji sequence that starts with the
+// character C, whose next character is at byte J of Text; 0 if there is
+// none. A sequence is drawn as the view shapes it: a pair of regional
+// indicators (flag), or a character with emoji modifiers (skin tones),
+// a combining keycap, tags (subdivision flags) or characters joined by
+// U+200D (ZWJ). A variation selector alone is not a sequence (FontForChar
+// takes the font it asks for).
+function EmojiSequenceEnd(const Text: string; J: Integer;
+  C: UInt32): Integer;
+var
+  K, L: Integer;
+  N, N2: UInt32;
+  Joined: Boolean;
+begin
+  Result := 0;
+  if (C >= $1F1E6) and (C <= $1F1FF) then
+  begin
+    K := J;
+    N := PeekUtf8Char(Text, K);
+    if (N >= $1F1E6) and (N <= $1F1FF) then
+    begin
+      ReadUtf8Char(Text, K);
+      Result := K;
+    end;
+    Exit;
+  end;
+  Joined := False;
+  while J <= Length(Text) do
+  begin
+    K := J;
+    N := ReadUtf8Char(Text, K);
+    if (N = $FE0E) or (N = $FE0F) then
+      J := K
+    else if ((N >= $1F3FB) and (N <= $1F3FF)) or (N = $20E3) or
+       ((N >= $E0020) and (N <= $E007F)) then
+    begin
+      J := K;
+      Joined := True;
+    end
+    // ZWJ of emoji (scripts below U+2000 join their letters by shaping
+    // the whole text, which the PDF does not do)
+    else if (N = $200D) and (C >= $2000) and (K <= Length(Text)) then
+    begin
+      L := K;
+      N2 := ReadUtf8Char(Text, L);
+      if N2 = 0 then Break;
+      J := L;
+      Joined := True;
+    end
+    else
+      Break;
+  end;
+  if Joined then
+    Result := J;
+end;
+
+// The emoji sequence of Text that starts at byte Start, as the view draws
+// it, if there is one there (Next: the byte after the first character,
+// moved after the sequence); nil: the characters are drawn one by one.
+// The glyphs come from the text system of the view, in faces drawn by
+// glyph (embedded fonts and colour bitmaps).
+function TPixiePdfCanvas.ShapedSequence(Info: TPixiePdfFontInfo;
+  const Text: string; Start: Integer; var Next: Integer): TPixiePdfShaped;
+var
+  C: UInt32;
+  K, E, I: Integer;
+  Seq: string;
+  R: TPixieShapedText;
+  F: TPixiePdfFontInfo;
+begin
+  Result := nil;
+  if not FMatcher.Available then Exit;
+  K := Start;
+  C := ReadUtf8Char(Text, K);
+  E := EmojiSequenceEnd(Text, K, C);
+  if E = 0 then Exit;
+  Seq := Copy(Text, Start, E - Start);
+  if Info.Sequences = nil then
+    Info.Sequences := TObjectDictionary<string, TPixiePdfShaped>.Create(
+      [doOwnsValues]);
+  if not Info.Sequences.TryGetValue(Seq, Result) then
+  begin
+    Result := TPixiePdfShaped.Create;
+    Info.Sequences.Add(Seq, Result);
+    if FMatcher.Shape(Info.FamilyName, Info.Weight, Info.Italic,
+      Info.FontSize, Seq, R) then
+    begin
+      Result.Valid := True;
+      Result.Width := R.Width;
+      SetLength(Result.Glyphs, Length(R.Glyphs));
+      for I := 0 to High(R.Glyphs) do
+      begin
+        F := FontInfoForMatch(Info, R.Glyphs[I].M, R.Glyphs[I].Scale);
+        if (F = nil) or (R.Glyphs[I].Glyph > $FFFF) or
+           (R.Glyphs[I].Glyph >= UInt32(F.TtFont.NumGlyphs)) or
+           not (FaceEmbedded(F.Face) or F.Face.Bitmaps) then
+        begin
+          Result.Valid := False;
+          Break;
+        end;
+        Result.Glyphs[I].Font := F;
+        Result.Glyphs[I].Glyph := R.Glyphs[I].Glyph;
+        Result.Glyphs[I].X := R.Glyphs[I].X;
+        Result.Glyphs[I].Y := R.Glyphs[I].Y;
+      end;
+    end;
+  end;
+  if Result.Valid then
+    Next := E
+  else
+    Result := nil;
+end;
+
+// UTF-16BE hex of a text, for an ActualText string
+function PdfUtf16Hex(const Text: string): AnsiString;
+var
+  I: Integer;
+  C: UInt32;
+begin
+  Result := '';
+  I := 1;
+  while I <= Length(Text) do
+  begin
+    C := ReadUtf8Char(Text, I);
+    if C = 0 then Break;
+    Result := Result + CodepointToUtf16Hex(C);
+  end;
+end;
+
+// The glyphs of a shaped sequence, each where the view puts it, marked
+// with the characters of the sequence (ActualText) for the text of the PDF
+procedure TPixiePdfCanvas.DrawShaped(Sh: TPixiePdfShaped;
+  const Text: string; X, BaselineY: Single; const Color: TPixieWebColor);
+var
+  I, Code, Page: Integer;
+  F: TPixiePdfFontInfo;
+  G: UInt16;
+  CG: TPixiePdfColorGlyph;
+begin
+  EmitLn('/Span << /ActualText <FEFF' + PdfUtf16Hex(Text) + '> >> BDC');
+  for I := 0 to High(Sh.Glyphs) do
+  begin
+    F := Sh.Glyphs[I].Font;
+    G := Sh.Glyphs[I].Glyph;
+    RegisterFontUsedGlyph(F, G, 0);
+    if F.Face.Colr then
+    begin
+      CG := ColorGlyph(F, G, Color);
+      if CG <> nil then
+      begin
+        DrawColorGlyph(F, CG, G, X + Sh.Glyphs[I].X,
+          BaselineY + Sh.Glyphs[I].Y, Color);
+        Continue;
+      end;
+    end;
+    if F.Face.Bitmaps then
+    begin
+      // A code of the glyph itself (no character has it)
+      Code := SimpleFontCode(F.Face, PdfGlyphCode or G, Page);
+      EmitTextRun(F, Page, AnsiString(LowerCase(IntToHex(Code, 2))),
+        X + Sh.Glyphs[I].X, BaselineY + Sh.Glyphs[I].Y, Color);
+    end
+    else
+      EmitTextRun(F, 0, AnsiString(LowerCase(IntToHex(G, 4))),
+        X + Sh.Glyphs[I].X, BaselineY + Sh.Glyphs[I].Y, Color);
+  end;
+  EmitLn('EMC');
+  // The colour of the text again (a colour glyph sets its own)
+  SetPdfColor(Color, True);
 end;
 
 // PDF name of the embedded font: the PostScript name (or the family name)
@@ -1113,12 +1567,19 @@ var
   Asc, Desc: Single;
   BaseName: AnsiString;
   FullData: TBytes;
-  Subset: Boolean;
+  Subset, Cff: Boolean;
 begin
   // A font is also created for text that is measured but never drawn; it
   // has no glyphs and no page refers to it, so it is not written at all
   if (Face.TtFont = nil) or (Face.UsedGlyphs.Count = 0) then Exit;
-  if FFontEmbedding = pfeNone then
+  {$IFDEF FPC}
+  if Face.Bitmaps then
+  begin
+    BuildBitmapFontObjects(Face);
+    Exit;
+  end;
+  {$ENDIF}
+  if not FaceEmbedded(Face) then
   begin
     BuildSimpleFontObjects(Face);
     Exit;
@@ -1126,28 +1587,46 @@ begin
 
   Scale := 1000.0 / Face.TtFont.UnitsPerEm;
 
-  // 1. FontFile2 — Flate-compressed .ttf, the subset or the whole font.
-  // A font collection (.ttc) cannot be embedded as it is, so its font is
-  // always written as a subset.
-  FullData := Face.TtFont.GetFullData;
-  Subset := (FFontEmbedding = pfeSubset) or
-    ((Length(FullData) >= 4) and (FullData[0] = Ord('t')) and
-     (FullData[1] = Ord('t')) and (FullData[2] = Ord('c')) and
-     (FullData[3] = Ord('f')));
-  if Subset then
+  // 1. The font program, Flate-compressed. PostScript outlines (CFF):
+  // FontFile3, a CID-keyed CFF of the glyphs used (all of them when the
+  // whole font is embedded), whose CIDs are the glyph ids of the font.
+  // TrueType outlines: FontFile2, the subset or the whole .ttf; a font
+  // collection (.ttc) cannot be embedded as it is, so its font is always
+  // written as a subset.
+  Cff := Face.TtFont.HasCffOutlines;
+  if Cff then
   begin
-    FontData := Face.TtFont.BuildSubsetFont(Face.UsedGlyphs);
-    // BuildSubsetFont returns the whole font when it cannot subset it
-    if Pointer(FontData) = Pointer(FullData) then
-      Subset := False;
-  end
-  else
-    FontData := FullData;
-  BaseName := PdfFontBaseName(Face.TtFont, Face.UsedGlyphs, Subset);
+    Subset := FFontEmbedding <> pfeFullFont;
+    BaseName := PdfFontBaseName(Face.TtFont, Face.UsedGlyphs, Subset);
+    FontData := Face.TtFont.BuildCffSubset(Face.UsedGlyphs, not Subset,
+      BaseName);
+    Cff := FontData <> nil;
+  end;
+  if not Cff then
+  begin
+    FullData := Face.TtFont.GetFullData;
+    Subset := (FFontEmbedding <> pfeFullFont) or
+      ((Length(FullData) >= 4) and (FullData[0] = Ord('t')) and
+       (FullData[1] = Ord('t')) and (FullData[2] = Ord('c')) and
+       (FullData[3] = Ord('f')));
+    if Subset then
+    begin
+      FontData := Face.TtFont.BuildSubsetFont(Face.UsedGlyphs);
+      // BuildSubsetFont returns the whole font when it cannot subset it
+      if Pointer(FontData) = Pointer(FullData) then
+        Subset := False;
+    end
+    else
+      FontData := FullData;
+    BaseName := PdfFontBaseName(Face.TtFont, Face.UsedGlyphs, Subset);
+  end;
 
   FontFile := FWriter.AllocObject;
   Face.FontFileObjId := FontFile.Id;
-  FontFile.AddEntry('Length1', AnsiString(IntToStr(Length(FontData))));
+  if Cff then
+    FontFile.AddEntry('Subtype', '/CIDFontType0C')
+  else
+    FontFile.AddEntry('Length1', AnsiString(IntToStr(Length(FontData))));
   FontFile.SetStream(FontData, True);
 
   // 2. FontDescriptor
@@ -1176,7 +1655,10 @@ begin
   Descriptor.AddEntry('CapHeight',
     PdfFloat(Face.TtFont.CapHeight * Scale));
   Descriptor.AddEntry('StemV', '80');
-  Descriptor.AddEntry('FontFile2', PdfRef(FontFile.Id));
+  if Cff then
+    Descriptor.AddEntry('FontFile3', PdfRef(FontFile.Id))
+  else
+    Descriptor.AddEntry('FontFile2', PdfRef(FontFile.Id));
 
   // 3. /W array (glyph widths for used glyphs)
   SortedGlyphs := TPixieUInt16List.Create;
@@ -1198,18 +1680,23 @@ begin
     SortedGlyphs.Free;
   end;
 
-  // 4. CIDFontType2
+  // 4. CIDFontType2 (TrueType), CIDFontType0 (CFF)
   CidFont := FWriter.AllocObject;
   Face.CidFontObjId := CidFont.Id;
   CidFont.AddEntry('Type', '/Font');
-  CidFont.AddEntry('Subtype', '/CIDFontType2');
+  if Cff then
+    CidFont.AddEntry('Subtype', '/CIDFontType0')
+  else
+    CidFont.AddEntry('Subtype', '/CIDFontType2');
   CidFont.AddEntry('BaseFont', '/' + BaseName);
   CidFont.AddEntry('CIDSystemInfo',
     '<< /Registry (Adobe) /Ordering (Identity) /Supplement 0 >>');
   CidFont.AddEntry('FontDescriptor', PdfRef(Descriptor.Id));
   CidFont.AddEntry('W', WArray);
   CidFont.AddEntry('DW', '1000');
-  CidFont.AddEntry('CIDToGIDMap', '/Identity');
+  // CFF: the charset of the subset maps the CIDs to its glyphs
+  if not Cff then
+    CidFont.AddEntry('CIDToGIDMap', '/Identity');
 
   // 5. ToUnicode CMap
   ToUnicode := FWriter.AllocObject;
@@ -1230,8 +1717,10 @@ begin
   // Build bfchar entries
   SortedGlyphs := TPixieUInt16List.Create;
   try
+    // Glyphs of characters (not the layers of colour glyphs)
     for Pair in Face.UsedGlyphs do
-      SortedGlyphs.Add(Pair.Key);
+      if Pair.Value <> 0 then
+        SortedGlyphs.Add(Pair.Key);
     SortedGlyphs.Sort;
 
     if SortedGlyphs.Count > 0 then
@@ -1276,6 +1765,8 @@ begin
   Type0.AddEntry('Encoding', '/Identity-H');
   Type0.AddEntry('DescendantFonts', '[' + PdfRef(CidFont.Id) + ']');
   Type0.AddEntry('ToUnicode', PdfRef(ToUnicode.Id));
+
+  BuildColorGlyphs(Face);
 end;
 
 // Glyph name of a character for the /Differences encoding of a not embedded
@@ -1398,6 +1889,157 @@ begin
     Face.PageObjIds.Add(Font.Id);
   end;
 end;
+
+{$IFDEF FPC}
+// Type 3 fonts of the colour bitmap glyphs of a font, 255 characters each:
+// each glyph draws the PNG image of the font (only the glyphs used), placed
+// and scaled as FreeType and cairo place the bitmap of the strike, with
+// the advance of the font; a ToUnicode map keeps the text
+procedure TPixiePdfCanvas.BuildBitmapFontObjects(Face: TPixiePdfFontFace);
+var
+  Font, ToUnicode, Proc, Descriptor: TPixiePdfObject;
+  Images: TDictionary<UInt16, TPixieImageHandle>;
+  Img: TPixieImageHandle;
+  Diffs, Widths, CmapStr, Procs, XObjs, Ops, Name, BaseName: AnsiString;
+  Scale, K2, Adv, BL, BB, BR, BT: Single;
+  Page, First, Count, K, Ppem, L, T, W, H, NEnt: Integer;
+  Ent: AnsiString;
+  HasBox: Boolean;
+  Cp: UInt32;
+  G: UInt16;
+  Png: TBytes;
+begin
+  if Face.Chars.Count = 0 then Exit;
+  Scale := 1000.0 / Face.TtFont.UnitsPerEm;
+  BaseName := PdfFontBaseName(Face.TtFont, Face.UsedGlyphs, False);
+  Images := TDictionary<UInt16, TPixieImageHandle>.Create;
+  try
+    for Page := 0 to (Face.Chars.Count - 1) div 255 do
+    begin
+      First := Page * 255;
+      Count := Min(255, Face.Chars.Count - First);
+      Diffs := '[1';
+      Widths := '[';
+      Procs := '<<';
+      XObjs := '<<';
+      HasBox := False;
+      BL := 0; BB := 0; BR := 0; BT := 0;
+      CmapStr :=
+        '/CIDInit /ProcSet findresource begin'#10 +
+        '12 dict begin'#10 +
+        'begincmap'#10 +
+        '/CIDSystemInfo'#10 +
+        '<< /Registry (Adobe) /Ordering (UCS) /Supplement 0 >> def'#10 +
+        '/CMapName /Adobe-Identity-UCS def'#10 +
+        '/CMapType 2 def'#10 +
+        '1 begincodespacerange'#10 +
+        '<00> <FF>'#10 +
+        'endcodespacerange'#10;
+      Ent := '';
+      NEnt := 0;
+      for K := 0 to Count - 1 do
+      begin
+        Cp := Face.Chars[First + K];
+        if Cp and PdfGlyphCode <> 0 then
+          G := Cp and $FFFF
+        else
+          G := Face.TtFont.CharToGlyph(Cp);
+        Name := 'g' + AnsiString(IntToStr(K + 1));
+        Adv := Face.TtFont.GetGlyphWidth(G) * Scale;
+        Diffs := Diffs + ' /' + Name;
+        Widths := Widths + PdfFloat(Adv) + ' ';
+        // d0: the glyph has its own colours
+        Ops := PdfFloat(Adv) + ' 0 d0'#10;
+        if not Images.TryGetValue(G, Img) then
+        begin
+          Img := 0;
+          if Face.TtFont.GetColorBitmap(G, Png, Ppem, L, T, W, H) then
+            Img := LoadImageFPImage(Png);
+          Images.Add(G, Img);
+        end;
+        if (Img <> 0) and Face.TtFont.GetColorBitmap(G, Png, Ppem, L, T, W,
+          H) then
+        begin
+          // Strike pixels to glyph space (1000 units per em)
+          K2 := 1000.0 / Ppem;
+          Ops := Ops + 'q ' + PdfFloat(W * K2) + ' 0 0 ' + PdfFloat(H * K2) +
+            ' ' + PdfFloat(L * K2) + ' ' + PdfFloat((T - H) * K2) +
+            ' cm /' + TPixiePdfImageInfo(Img).PdfName + ' Do Q'#10;
+          if Pos('/' + TPixiePdfImageInfo(Img).PdfName + ' ', XObjs) = 0 then
+            XObjs := XObjs + ' /' + TPixiePdfImageInfo(Img).PdfName + ' ' +
+              PdfRef(TPixiePdfImageInfo(Img).ObjId) + ' ';
+          if not HasBox then
+          begin
+            BL := L * K2; BB := (T - H) * K2; BR := (L + W) * K2; BT := T * K2;
+            HasBox := True;
+          end
+          else
+          begin
+            BL := Min(BL, L * K2); BB := Min(BB, (T - H) * K2);
+            BR := Max(BR, (L + W) * K2); BT := Max(BT, T * K2);
+          end;
+        end;
+        Proc := FWriter.AllocObject;
+        Proc.SetStream(TEncoding.ASCII.GetBytes(string(Ops)), True);
+        Procs := Procs + ' /' + Name + ' ' + PdfRef(Proc.Id);
+        // The text of a glyph of a sequence is its ActualText
+        if Cp and PdfGlyphCode = 0 then
+        begin
+          Ent := Ent + '<' + AnsiString(IntToHex(K + 1, 2)) + '> <' +
+            CodepointToUtf16Hex(Cp) + '>'#10;
+          Inc(NEnt);
+        end;
+        if (NEnt = 100) or ((K = Count - 1) and (NEnt > 0)) then
+        begin
+          CmapStr := CmapStr + AnsiString(IntToStr(NEnt)) +
+            ' beginbfchar'#10 + Ent + 'endbfchar'#10;
+          Ent := '';
+          NEnt := 0;
+        end;
+      end;
+      Diffs := Diffs + ']';
+      Widths := Widths + ']';
+      Procs := Procs + ' >>';
+      XObjs := XObjs + '>>';
+      CmapStr := CmapStr +
+        'endcmap'#10 +
+        'CMapName currentdict /CMap defineresource pop'#10 +
+        'end'#10 +
+        'end'#10;
+
+      ToUnicode := FWriter.AllocObject;
+      ToUnicode.SetStream(TEncoding.ASCII.GetBytes(string(CmapStr)), True);
+
+      // The name of the font, for viewers and tools (symbolic: own glyphs)
+      Descriptor := FWriter.AllocObject;
+      Descriptor.AddEntry('Type', '/FontDescriptor');
+      Descriptor.AddEntry('FontName', '/' + BaseName);
+      Descriptor.AddEntry('Flags', '4');
+      Descriptor.AddEntry('FontBBox', PdfRect(BL, BB, BR, BT));
+      Descriptor.AddEntry('ItalicAngle', '0');
+
+      Font := FWriter.AllocObject;
+      Font.AddEntry('Type', '/Font');
+      Font.AddEntry('Subtype', '/Type3');
+      Font.AddEntry('Name', '/' + BaseName);
+      Font.AddEntry('FontDescriptor', PdfRef(Descriptor.Id));
+      Font.AddEntry('FontBBox', PdfRect(BL, BB, BR, BT));
+      Font.AddEntry('FontMatrix', '[0.001 0 0 0.001 0 0]');
+      Font.AddEntry('CharProcs', Procs);
+      Font.AddEntry('Encoding', '<< /Type /Encoding /Differences ' + Diffs +
+        ' >>');
+      Font.AddEntry('FirstChar', '1');
+      Font.AddEntry('LastChar', AnsiString(IntToStr(Count)));
+      Font.AddEntry('Widths', Widths);
+      Font.AddEntry('Resources', '<< /XObject ' + XObjs + ' >>');
+      Font.AddEntry('ToUnicode', PdfRef(ToUnicode.Id));
+      Face.PageObjIds.Add(Font.Id);
+    end;
+  finally
+    Images.Free;
+  end;
+end;
+{$ENDIF}
 
 procedure TPixiePdfCanvas.FinalizeFonts;
 var
@@ -1524,6 +2166,16 @@ begin
   FContentStream.Size := 0;
   FCurrentPage := FWriter.AllocPage(PageWidth, PageHeight);
   FAllPages.Add(FCurrentPage);
+  FHasTextBand := False;
+  FStateLevel := 0;
+  FMatrixLevel := -1;
+end;
+
+procedure TPixiePdfCanvas.SetTextBand(Top, Bottom: Single);
+begin
+  FTextBandTop := Top;
+  FTextBandBottom := Bottom;
+  FHasTextBand := True;
 end;
 
 procedure TPixiePdfCanvas.EndPage;
@@ -1582,11 +2234,16 @@ end;
 
 procedure TPixiePdfCanvas.SaveState;
 begin
+  Inc(FStateLevel);
   EmitLn('q');
 end;
 
 procedure TPixiePdfCanvas.RestoreState;
 begin
+  Dec(FStateLevel);
+  // The matrix went with the state it was set in
+  if FStateLevel < FMatrixLevel then
+    FMatrixLevel := -1;
   EmitLn('Q');
 end;
 
@@ -1616,6 +2273,7 @@ begin
   FResourceExtGState := FResourceExtGState + '/' + GsName + ' ' +
     PdfRef(GsObj.Id) + ' ';
 
+  Inc(FStateLevel);
   EmitLn('q');
   EmitLn('/' + GsName + ' gs');
 end;
@@ -1624,6 +2282,9 @@ procedure TPixiePdfCanvas.PopOpacity;
 begin
   if FOpacityTop >= 0 then
     Dec(FOpacityTop);
+  Dec(FStateLevel);
+  if FStateLevel < FMatrixLevel then
+    FMatrixLevel := -1;
   EmitLn('Q');
 end;
 
@@ -2127,6 +2788,7 @@ var
   I: Integer;
   Synthetic, Oblique, FromFontFace: Boolean;
   Sim: TPixiePdfFontSim;
+  VM: TPixieViewMetrics;
 begin
   FillChar(Metrics, SizeOf(Metrics), 0);
 
@@ -2138,44 +2800,30 @@ begin
   end;
 
   TtFont := FindOrCreateFont(Family, Descr.Weight,
-    Descr.Style = fstItalic, Sim);
+    Descr.Style = fstItalic, Descr.Size, Sim);
   if TtFont = nil then
   begin
     Result := 0;
     Exit;
   end;
 
-  if Sim.Matched then
-  begin
-    // Decided by the text system of the view
-    Synthetic := Sim.Bold;
-    Oblique := Sim.Oblique;
-  end
-  else
-  begin
-    // Synthetic bold where the view of this platform emboldens the face
-    FromFontFace := False;
-    for I := 0 to FInstalledFonts.Count - 1 do
-      if FInstalledFonts[I].TtFont = TtFont then
-      begin
-        FromFontFace := True;
-        Break;
-      end;
-    Synthetic := PdfSyntheticBold(Descr.Weight, TtFont, Descr.Size,
-      FromFontFace);
-    Oblique := PdfSyntheticOblique(Descr.Style = fstItalic, TtFont);
-  end;
+  FaceSimulations(TtFont, Sim, Descr.Weight, Descr.Style = fstItalic,
+    Descr.Size, Synthetic, Oblique);
 
   // Reuse existing font info if same font and size (avoids duplicate
   // PDF font objects and ensures glyph registration is shared)
   for I := 0 to FFonts.Count - 1 do
   begin
     Info := FFonts[I];
-    if (Info.TtFont = TtFont) and
+    // the same family, weight and style: the metrics and the font fallback
+    // of the view are those of the family
+    if (Info.TtFont = TtFont) and not Info.Fallback and
        (Abs(Info.FontSize - Descr.Size) < 0.01) and
        (Info.DecorationLine = Descr.DecorationLine) and
        (Info.SyntheticBold = Synthetic) and
-       (Info.SyntheticOblique = Oblique) then
+       (Info.SyntheticOblique = Oblique) and
+       (Info.FamilyName = Family) and (Info.Weight = Descr.Weight) and
+       (Info.Italic = (Descr.Style = fstItalic)) then
     begin
       Metrics := Info.Metrics;
       Result := TPixieFontHandle(Info);
@@ -2221,6 +2869,23 @@ begin
   else
     Metrics.ChWidth := Descr.Size * 0.5;
 
+  // The face lays text out with its ascent (as the view lays out a run of
+  // it); the metrics of the font are those the view gives it, which can
+  // come from another font of the family (GTK: the one that has the
+  // language of the text) and include the line gap
+  Info.RunAscent := Metrics.Ascent;
+  if Sim.Ascent > 0 then
+    Info.RunAscent := Sim.Ascent * Descr.Size;
+  if FMatcher.Available and FMatcher.ViewMetrics(Family, Descr.Weight,
+    Descr.Style = fstItalic, Descr.Size, VM) then
+  begin
+    Metrics.Ascent := VM.Ascent;
+    Metrics.Descent := VM.Descent;
+    Metrics.Height := VM.Height;
+    Metrics.XHeight := VM.XHeight;
+    Metrics.ChWidth := VM.ChWidth;
+  end;
+
   Metrics.SubShift := Metrics.Ascent * 0.25;
   Metrics.SuperShift := Metrics.Ascent * 0.35;
   Metrics.DrawSpaces := False;
@@ -2239,12 +2904,14 @@ end;
 function TPixiePdfCanvas.DoMeasureText(const Text: string;
   Handle: TPixieFontHandle): TPixiePixel;
 var
-  Info, Fallback: TPixiePdfFontInfo;
+  Info, UseFont: TPixiePdfFontInfo;
   Scale: Single;
   I, Len: Integer;
   Codepoint: UInt32;
   GlyphId, PrevGlyph: UInt16;
   TotalWidth: Single;
+  Start: Integer;
+  Sh: TPixiePdfShaped;
 begin
   Result := 0;
   if Handle = 0 then Exit;
@@ -2259,22 +2926,30 @@ begin
 
   while I <= Len do
   begin
+    Start := I;
     Codepoint := ReadUtf8Char(Text, I);
     if Codepoint = 0 then Break;
-
-    GlyphId := Info.TtFont.CharToGlyph(Codepoint);
-    if GlyphId = 0 then
+    // An emoji sequence: the advance the view gives it
+    Sh := ShapedSequence(Info, Text, Start, I);
+    if Sh <> nil then
     begin
-      Fallback := FindFallbackFontInfo(Info, Codepoint);
-      if Fallback <> nil then
-      begin
-        GlyphId := Fallback.TtFont.CharToGlyph(Codepoint);
-        TotalWidth := TotalWidth + Fallback.TtFont.GetGlyphWidth(GlyphId) *
-          (Fallback.FontSize / Fallback.TtFont.UnitsPerEm);
-        PrevGlyph := 0;
-        Continue;
-      end;
+      TotalWidth := TotalWidth + Sh.Width;
+      PrevGlyph := 0;
+      Continue;
     end;
+
+    if IsVariationSelector(Codepoint) then
+      Continue;
+    UseFont := FontForChar(Info, Codepoint, PeekUtf8Char(Text, I));
+    if UseFont <> Info then
+    begin
+      GlyphId := UseFont.TtFont.CharToGlyph(Codepoint);
+      TotalWidth := TotalWidth + UseFont.TtFont.GetGlyphWidth(GlyphId) *
+        (UseFont.FontSize / UseFont.TtFont.UnitsPerEm);
+      PrevGlyph := 0;
+      Continue;
+    end;
+    GlyphId := Info.TtFont.CharToGlyph(Codepoint);
     // Kerning of the pair, as DrawText draws it
     if PrevGlyph <> 0 then
       TotalWidth := TotalWidth +
@@ -2289,79 +2964,1188 @@ begin
   Result := TotalWidth;
 end;
 
+// A face is embedded with its glyphs: always for colour glyphs, which are
+// drawn with the glyphs of their layers
+function TPixiePdfCanvas.FaceEmbedded(Face: TPixiePdfFontFace): Boolean;
+begin
+  Result := (FFontEmbedding <> pfeNone) or Face.Colr;
+end;
+
+// ---------------------------------------------------------------------------
+// Colour glyphs of layers (COLR versions 0 and 1)
+// ---------------------------------------------------------------------------
+
+type
+  TPdfColrMatrix = array[0..5] of Double;
+  TPdfColrValues = array[0..3] of Double;
+
+  // Writes the paint graph of a colour glyph as PDF content in units of
+  // the font: a glyph clips with its outline (text of the embedded font in
+  // clipping mode), solid colours fill the clip, linear and radial
+  // gradients are shadings (extend modes by stitching functions, the
+  // alpha of their stops by a soft mask), sweep gradients wedges of one
+  // degree, transforms cm, composite modes blend modes or alpha masks of
+  // isolated groups. Region: the box the glyph covers (in units of the
+  // font), Acc: the matrix of the current space into the space of the
+  // glyph.
+  TPdfColrWriter = class
+    Canvas: TPixiePdfCanvas;
+    Font: TPixiePdfFontInfo;
+    Face: TPixiePdfFontFace;
+    Fg: TPixieWebColor;
+    UsesFg: Boolean;
+    Region: array[0..3] of Double;
+    Acc: TPdfColrMatrix;
+    function NewName(const Prefix: AnsiString): AnsiString;
+    function LocalBox(out X0, Y0, X1, Y1: Double): Boolean;
+    function FillRect: AnsiString;
+    function Color(Palette: UInt16; Alpha: Double;
+      out V: TPdfColrValues): Boolean;
+    function AlphaState(A: Double): AnsiString;
+    function FormObj(const Content: AnsiString; Isolated,
+      Luminosity: Boolean): TPixiePdfObject;
+    function Form(const Content: AnsiString): AnsiString;
+    function Masked(const Content, Mask: AnsiString;
+      Invert: Boolean): AnsiString;
+    function GradientFunction(P: TPixieColrPaint; Lo, Hi: Double;
+      AlphaChannel: Boolean): AnsiString;
+    function Shading(P: TPixieColrPaint; const Kind, Coords: AnsiString;
+      Lo, Hi: Double; ExtendLo, ExtendHi: Boolean): AnsiString;
+    function NormalizedStops(P: TPixieColrPaint; out S0, S1: Double): Boolean;
+    function Linear(P: TPixieColrPaint): AnsiString;
+    function Radial(P: TPixieColrPaint): AnsiString;
+    function Sweep(P: TPixieColrPaint): AnsiString;
+    function Composite(P: TPixieColrPaint): AnsiString;
+    function Paint(P: TPixieColrPaint): AnsiString;
+  end;
+
+function ColrMul(const M, A: TPdfColrMatrix): TPdfColrMatrix;
+begin
+  Result[0] := M[0] * A[0] + M[1] * A[2];
+  Result[1] := M[0] * A[1] + M[1] * A[3];
+  Result[2] := M[2] * A[0] + M[3] * A[2];
+  Result[3] := M[2] * A[1] + M[3] * A[3];
+  Result[4] := M[4] * A[0] + M[5] * A[2] + A[4];
+  Result[5] := M[4] * A[1] + M[5] * A[3] + A[5];
+end;
+
+function ColrNum(V: Double): AnsiString;
+begin
+  Result := PdfFloat(V);
+end;
+
+function TPdfColrWriter.NewName(const Prefix: AnsiString): AnsiString;
+begin
+  Inc(Face.ColrNames);
+  Result := Prefix + AnsiString(IntToStr(Face.ColrNames));
+end;
+
+// The box of the region of the glyph in the current space
+function TPdfColrWriter.LocalBox(out X0, Y0, X1, Y1: Double): Boolean;
+var
+  Det, X, Y: Double;
+  Inv: TPdfColrMatrix;
+  I: Integer;
+begin
+  Det := Acc[0] * Acc[3] - Acc[1] * Acc[2];
+  Result := Abs(Det) > 1e-12;
+  X0 := Region[0]; Y0 := Region[1]; X1 := Region[2]; Y1 := Region[3];
+  if not Result then Exit;
+  Inv[0] := Acc[3] / Det;
+  Inv[1] := -Acc[1] / Det;
+  Inv[2] := -Acc[2] / Det;
+  Inv[3] := Acc[0] / Det;
+  Inv[4] := (Acc[2] * Acc[5] - Acc[3] * Acc[4]) / Det;
+  Inv[5] := (Acc[1] * Acc[4] - Acc[0] * Acc[5]) / Det;
+  for I := 0 to 3 do
+  begin
+    if I and 1 = 0 then X := Region[0] else X := Region[2];
+    if I and 2 = 0 then Y := Region[1] else Y := Region[3];
+    if I = 0 then
+    begin
+      X0 := Inv[0] * X + Inv[2] * Y + Inv[4];
+      X1 := X0;
+      Y0 := Inv[1] * X + Inv[3] * Y + Inv[5];
+      Y1 := Y0;
+    end
+    else
+    begin
+      X0 := Min(X0, Inv[0] * X + Inv[2] * Y + Inv[4]);
+      X1 := Max(X1, Inv[0] * X + Inv[2] * Y + Inv[4]);
+      Y0 := Min(Y0, Inv[1] * X + Inv[3] * Y + Inv[5]);
+      Y1 := Max(Y1, Inv[1] * X + Inv[3] * Y + Inv[5]);
+    end;
+  end;
+end;
+
+// A rectangle over the region (filled within the current clip)
+function TPdfColrWriter.FillRect: AnsiString;
+var
+  X0, Y0, X1, Y1: Double;
+begin
+  Result := '';
+  if not LocalBox(X0, Y0, X1, Y1) then Exit;
+  Result := ColrNum(X0 - 1) + ' ' + ColrNum(Y0 - 1) + ' ' +
+    ColrNum(X1 - X0 + 2) + ' ' + ColrNum(Y1 - Y0 + 2) + ' re f'#10;
+end;
+
+// A colour of the palette (or of the text) with an alpha: red, green,
+// blue, alpha
+function TPdfColrWriter.Color(Palette: UInt16; Alpha: Double;
+  out V: TPdfColrValues): Boolean;
+var
+  R, G, B, A: Byte;
+begin
+  Result := True;
+  if Palette = $FFFF then
+  begin
+    V[0] := Fg.Red / 255; V[1] := Fg.Green / 255; V[2] := Fg.Blue / 255;
+    V[3] := Alpha;
+    Exit;
+  end;
+  Result := Font.TtFont.GetPaletteColor(Palette, R, G, B, A);
+  V[0] := R / 255; V[1] := G / 255; V[2] := B / 255;
+  V[3] := Alpha * A / 255;
+end;
+
+// An ExtGState of a fill alpha, '' for opaque
+function TPdfColrWriter.AlphaState(A: Double): AnsiString;
+var
+  Key: AnsiString;
+begin
+  Result := '';
+  if A >= 0.999 then Exit;
+  Key := 'a' + ColrNum(A);
+  if not Face.ColrStates.TryGetValue(Key, Result) then
+  begin
+    Result := NewName('g');
+    Face.ColrExtGState := Face.ColrExtGState + '/' + Result + ' << /ca ' +
+      ColrNum(Max(A, 0)) + ' >> ';
+    Face.ColrStates.Add(Key, Result);
+  end;
+  Result := '/' + Result + ' gs ';
+end;
+
+// A form XObject of content in the current space (a transparency group)
+function TPdfColrWriter.FormObj(const Content: AnsiString; Isolated,
+  Luminosity: Boolean): TPixiePdfObject;
+var
+  X0, Y0, X1, Y1: Double;
+  Group: AnsiString;
+begin
+  LocalBox(X0, Y0, X1, Y1);
+  Result := Canvas.FWriter.AllocObject;
+  Result.AddEntry('Type', '/XObject');
+  Result.AddEntry('Subtype', '/Form');
+  Result.AddEntry('BBox', PdfRect(X0 - 2, Y0 - 2, X1 + 2, Y1 + 2));
+  Group := '<< /S /Transparency';
+  if Isolated then
+    Group := Group + ' /I true';
+  if Luminosity then
+    Group := Group + ' /CS /DeviceGray';
+  Result.AddEntry('Group', Group + ' >>');
+  Result.SetStream(TEncoding.ASCII.GetBytes(string(Content)), True);
+  Face.ColrForms.Add(Result);
+end;
+
+// An isolated group of content, by its name in the XObjects
+function TPdfColrWriter.Form(const Content: AnsiString): AnsiString;
+var
+  Obj: TPixiePdfObject;
+begin
+  Obj := FormObj(Content, True, False);
+  Result := NewName('x');
+  Face.ColrXObject := Face.ColrXObject + '/' + Result + ' ' +
+    PdfRef(Obj.Id) + ' ';
+end;
+
+// Content shown through the alpha of other content (its complement for
+// Invert), both as groups
+function TPdfColrWriter.Masked(const Content, Mask: AnsiString;
+  Invert: Boolean): AnsiString;
+var
+  Gs, M: AnsiString;
+begin
+  Result := '';
+  if Content = '' then Exit;
+  if Mask = '' then
+  begin
+    if Invert then
+      Result := Content;
+    Exit;
+  end;
+  M := '<< /Type /Mask /S /Alpha /G ' +
+    PdfRef(FormObj(Mask, True, False).Id);
+  if Invert then
+    M := M + ' /TR << /FunctionType 2 /Domain [0 1] /C0 [1] /C1 [0] /N 1 >>';
+  Gs := NewName('g');
+  Face.ColrExtGState := Face.ColrExtGState + '/' + Gs + ' << /SMask ' +
+    M + ' >> >> ';
+  Result := 'q /' + Gs + ' gs /' + Form(Content) + ' Do Q'#10;
+end;
+
+function TPdfColrWriter.NormalizedStops(P: TPixieColrPaint;
+  out S0, S1: Double): Boolean;
+var
+  I, J: Integer;
+  T: TPixieColrStop;
+begin
+  // Sorted by offset (stable)
+  for I := 1 to High(P.Stops) do
+  begin
+    T := P.Stops[I];
+    J := I - 1;
+    while (J >= 0) and (P.Stops[J].Offset > T.Offset) do
+    begin
+      P.Stops[J + 1] := P.Stops[J];
+      Dec(J);
+    end;
+    P.Stops[J + 1] := T;
+  end;
+  Result := Length(P.Stops) > 0;
+  S0 := 0;
+  S1 := 0;
+  if not Result then Exit;
+  S0 := P.Stops[0].Offset;
+  S1 := P.Stops[High(P.Stops)].Offset;
+  for I := 0 to High(P.Stops) do
+    if P.Stops[I].Palette = $FFFF then
+      UsesFg := True;
+end;
+
+// The function of a colour line over [Lo, Hi] of the normalized line
+// (0: first stop, 1: last stop), with its extend mode: colours (or the
+// alpha of the stops)
+function TPdfColrWriter.GradientFunction(P: TPixieColrPaint; Lo, Hi: Double;
+  AlphaChannel: Boolean): AnsiString;
+var
+  S0, S1, U0, U1, M, K, A, B: Double;
+  I, J, N: Integer;
+  V0, V1: TPdfColrValues;
+  Base, Funcs, Bounds, Encode: AnsiString;
+  Cuts: array of Double;
+
+  function Values(const V: TPdfColrValues): AnsiString;
+  begin
+    if AlphaChannel then
+      Result := '[' + ColrNum(V[3]) + ']'
+    else
+      Result := '[' + ColrNum(V[0]) + ' ' + ColrNum(V[1]) + ' ' +
+        ColrNum(V[2]) + ']';
+  end;
+
+  function Constant(const V: TPdfColrValues): AnsiString;
+  begin
+    Result := '<< /FunctionType 2 /Domain [0 1] /C0 ' + Values(V) +
+      ' /C1 ' + Values(V) + ' /N 1 >>';
+  end;
+
+  procedure AddCut(X: Double);
+  begin
+    if (X > Lo + 1e-6) and (X < Hi - 1e-6) then
+    begin
+      SetLength(Cuts, Length(Cuts) + 1);
+      Cuts[High(Cuts)] := X;
+    end;
+  end;
+
+begin
+  NormalizedStops(P, S0, S1);
+  N := Length(P.Stops);
+  // The base function over [0, 1]: segments between stops
+  Funcs := '';
+  Bounds := '';
+  Encode := '';
+  J := 0;
+  if S1 - S0 >= 1e-9 then
+    for I := 0 to N - 2 do
+    begin
+      U0 := (P.Stops[I].Offset - S0) / (S1 - S0);
+      U1 := (P.Stops[I + 1].Offset - S0) / (S1 - S0);
+      if U1 - U0 < 1e-6 then Continue;
+      Color(P.Stops[I].Palette, P.Stops[I].Alpha, V0);
+      Color(P.Stops[I + 1].Palette, P.Stops[I + 1].Alpha, V1);
+      if J > 0 then
+        Bounds := Bounds + ColrNum(U0) + ' ';
+      Funcs := Funcs + '<< /FunctionType 2 /Domain [0 1] /C0 ' +
+        Values(V0) + ' /C1 ' + Values(V1) + ' /N 1 >> ';
+      Encode := Encode + '0 1 ';
+      Inc(J);
+    end;
+  Color(P.Stops[0].Palette, P.Stops[0].Alpha, V0);
+  Color(P.Stops[N - 1].Palette, P.Stops[N - 1].Alpha, V1);
+  if J = 0 then
+    Base := Constant(V1)
+  else if J = 1 then
+    Base := Trim(Funcs)
+  else
+    Base := '<< /FunctionType 3 /Domain [0 1] /Functions [' + Funcs +
+      '] /Bounds [' + Trim(Bounds) + '] /Encode [' + Trim(Encode) + '] >>';
+  if (Abs(Lo) < 1e-9) and (Abs(Hi - 1) < 1e-9) then
+    Exit(Base);
+  // Segments of [Lo, Hi]: periods (repeat, reflect) or the pads
+  Cuts := nil;
+  if P.Extend in [1, 2] then
+  begin
+    for I := Ceil(Lo) to Floor(Hi) do
+      AddCut(I);
+  end
+  else
+  begin
+    AddCut(0);
+    AddCut(1);
+  end;
+  Funcs := '';
+  Bounds := '';
+  Encode := '';
+  for I := 0 to Length(Cuts) do
+  begin
+    if I = 0 then A := Lo else A := Cuts[I - 1];
+    if I = Length(Cuts) then B := Hi else B := Cuts[I];
+    if I > 0 then
+      Bounds := Bounds + ColrNum(A) + ' ';
+    M := (A + B) / 2;
+    if P.Extend in [1, 2] then
+    begin
+      K := Floor(M);
+      if (P.Extend = 2) and Odd(Round(K)) then
+        Encode := Encode + ColrNum(1 - (A - K)) + ' ' +
+          ColrNum(1 - (B - K)) + ' '
+      else
+        Encode := Encode + ColrNum(A - K) + ' ' + ColrNum(B - K) + ' ';
+      Funcs := Funcs + Base + ' ';
+    end
+    else if B <= 1e-9 then
+    begin
+      Funcs := Funcs + Constant(V0) + ' ';
+      Encode := Encode + '0 1 ';
+    end
+    else if A >= 1 - 1e-9 then
+    begin
+      Funcs := Funcs + Constant(V1) + ' ';
+      Encode := Encode + '0 1 ';
+    end
+    else
+    begin
+      Funcs := Funcs + Base + ' ';
+      Encode := Encode + ColrNum(Max(A, 0)) + ' ' + ColrNum(Min(B, 1)) + ' ';
+    end;
+  end;
+  if Cuts = nil then
+    Exit('<< /FunctionType 3 /Domain [' + ColrNum(Lo) + ' ' + ColrNum(Hi) +
+      '] /Functions [' + Funcs + '] /Bounds [] /Encode [' + Trim(Encode) +
+      '] >>');
+  Result := '<< /FunctionType 3 /Domain [' + ColrNum(Lo) + ' ' +
+    ColrNum(Hi) + '] /Functions [' + Funcs + '] /Bounds [' + Trim(Bounds) +
+    '] /Encode [' + Trim(Encode) + '] >>';
+end;
+
+// A gradient as a shading (Kind 2 axial, 3 radial), with a soft mask of
+// the alpha of its stops when not opaque
+function TPdfColrWriter.Shading(P: TPixieColrPaint;
+  const Kind, Coords: AnsiString; Lo, Hi: Double;
+  ExtendLo, ExtendHi: Boolean): AnsiString;
+var
+  Ext, Name, MaskName, Gs: AnsiString;
+  I: Integer;
+  Opaque: Boolean;
+  V: TPdfColrValues;
+
+  function Make(Gray: Boolean): AnsiString;
+  var
+    Obj: TPixiePdfObject;
+    Space: AnsiString;
+  begin
+    if Gray then Space := '/DeviceGray' else Space := '/DeviceRGB';
+    Obj := Canvas.FWriter.AllocObject;
+    Obj.AddEntry('ShadingType', Kind);
+    Obj.AddEntry('ColorSpace', Space);
+    Obj.AddEntry('Coords', '[' + Coords + ']');
+    Obj.AddEntry('Domain', '[' + ColrNum(Lo) + ' ' + ColrNum(Hi) + ']');
+    Obj.AddEntry('Function', GradientFunction(P, Lo, Hi, Gray));
+    Obj.AddEntry('Extend', Ext);
+    Result := NewName('s');
+    Face.ColrShading := Face.ColrShading + '/' + Result + ' ' +
+      PdfRef(Obj.Id) + ' ';
+  end;
+
+begin
+  Ext := '[';
+  if ExtendLo then Ext := Ext + 'true ' else Ext := Ext + 'false ';
+  if ExtendHi then Ext := Ext + 'true]' else Ext := Ext + 'false]';
+  Opaque := True;
+  for I := 0 to High(P.Stops) do
+  begin
+    Color(P.Stops[I].Palette, P.Stops[I].Alpha, V);
+    if V[3] < 0.999 then
+      Opaque := False;
+  end;
+  Name := Make(False);
+  if Opaque then
+    Exit('/' + Name + ' sh'#10);
+  MaskName := Make(True);
+  Gs := NewName('g');
+  Face.ColrExtGState := Face.ColrExtGState + '/' + Gs +
+    ' << /SMask << /Type /Mask /S /Luminosity /G ' +
+    PdfRef(FormObj('/' + MaskName + ' sh'#10, True, True).Id) + ' >> >> ';
+  Result := 'q /' + Gs + ' gs /' + Name + ' sh Q'#10;
+end;
+
+// Linear gradient: the line from p0 to p1 projected onto the normal of
+// p0-p2, then the stops normalized to their first and last offsets
+function TPdfColrWriter.Linear(P: TPixieColrPaint): AnsiString;
+var
+  S0, S1, Nx, Ny, Dot, Len2, Qx0, Qy0, Qx1, Qy1, Dx, Dy, U, Lo, Hi: Double;
+  X0, Y0, X1, Y1, Px, Py: Double;
+  I: Integer;
+  V: TPdfColrValues;
+begin
+  Result := '';
+  if not NormalizedStops(P, S0, S1) then Exit;
+  Nx := P.P[5] - P.P[1];
+  Ny := P.P[0] - P.P[4];
+  Len2 := Nx * Nx + Ny * Ny;
+  Dx := P.P[2] - P.P[0];
+  Dy := P.P[3] - P.P[1];
+  if Len2 > 1e-9 then
+  begin
+    Dot := (Dx * Nx + Dy * Ny) / Len2;
+    Dx := Dot * Nx;
+    Dy := Dot * Ny;
+  end;
+  if (S1 - S0 < 1e-9) or (Dx * Dx + Dy * Dy < 1e-9) then
+  begin
+    // No line: the colour of the last stop
+    Color(P.Stops[High(P.Stops)].Palette, P.Stops[High(P.Stops)].Alpha, V);
+    Exit('q ' + AlphaState(V[3]) + ColrNum(V[0]) + ' ' + ColrNum(V[1]) +
+      ' ' + ColrNum(V[2]) + ' rg ' + FillRect + 'Q'#10);
+  end;
+  Qx0 := P.P[0] + S0 * Dx; Qy0 := P.P[1] + S0 * Dy;
+  Qx1 := P.P[0] + S1 * Dx; Qy1 := P.P[1] + S1 * Dy;
+  Lo := 0;
+  Hi := 1;
+  if P.Extend in [1, 2] then
+  begin
+    // The periods over the region
+    LocalBox(X0, Y0, X1, Y1);
+    Len2 := Sqr(Qx1 - Qx0) + Sqr(Qy1 - Qy0);
+    for I := 0 to 3 do
+    begin
+      if I and 1 = 0 then Px := X0 else Px := X1;
+      if I and 2 = 0 then Py := Y0 else Py := Y1;
+      U := ((Px - Qx0) * (Qx1 - Qx0) + (Py - Qy0) * (Qy1 - Qy0)) / Len2;
+      Lo := Min(Lo, Floor(U));
+      Hi := Max(Hi, Ceil(U));
+    end;
+    Lo := Max(Lo, -64);
+    Hi := Min(Hi, 65);
+  end;
+  Result := Shading(P, '2', ColrNum(Qx0 + Lo * (Qx1 - Qx0)) + ' ' +
+    ColrNum(Qy0 + Lo * (Qy1 - Qy0)) + ' ' +
+    ColrNum(Qx0 + Hi * (Qx1 - Qx0)) + ' ' +
+    ColrNum(Qy0 + Hi * (Qy1 - Qy0)), Lo, Hi, True, True);
+end;
+
+// Radial gradient of two circles, the stops normalized as for linear
+function TPdfColrWriter.Radial(P: TPixieColrPaint): AnsiString;
+var
+  S0, S1, Cx0, Cy0, R0, Cx1, Cy1, R1, Lo, Hi, T, Zero: Double;
+  X0, Y0, X1, Y1: Double;
+  ExtLo: Boolean;
+  N: Integer;
+
+  procedure At(U: Double; out X, Y, R: Double);
+  begin
+    X := Cx0 + U * (Cx1 - Cx0);
+    Y := Cy0 + U * (Cy1 - Cy0);
+    R := R0 + U * (R1 - R0);
+  end;
+
+  function Covers(U: Double): Boolean;
+  var
+    X, Y, R: Double;
+  begin
+    At(U, X, Y, R);
+    Result := (R >= 0) and
+      (Sqrt(Sqr(X0 - X) + Sqr(Y0 - Y)) <= R) and
+      (Sqrt(Sqr(X1 - X) + Sqr(Y0 - Y)) <= R) and
+      (Sqrt(Sqr(X0 - X) + Sqr(Y1 - Y)) <= R) and
+      (Sqrt(Sqr(X1 - X) + Sqr(Y1 - Y)) <= R);
+  end;
+
+  function Circle(U: Double): AnsiString;
+  var
+    X, Y, R: Double;
+  begin
+    At(U, X, Y, R);
+    Result := ColrNum(X) + ' ' + ColrNum(Y) + ' ' + ColrNum(Max(R, 0));
+  end;
+
+begin
+  Result := '';
+  if not NormalizedStops(P, S0, S1) then Exit;
+  if S1 - S0 < 1e-9 then
+    S1 := S0 + 1;
+  // The circles at the first and the last stop
+  Cx0 := P.P[0] + S0 * (P.P[3] - P.P[0]);
+  Cy0 := P.P[1] + S0 * (P.P[4] - P.P[1]);
+  R0 := P.P[2] + S0 * (P.P[5] - P.P[2]);
+  Cx1 := P.P[0] + S1 * (P.P[3] - P.P[0]);
+  Cy1 := P.P[1] + S1 * (P.P[4] - P.P[1]);
+  R1 := P.P[2] + S1 * (P.P[5] - P.P[2]);
+  // Where the radius is 0 (circles of negative radii are not drawn)
+  Zero := -1e9;
+  if Abs(R1 - R0) > 1e-9 then
+    Zero := -R0 / (R1 - R0);
+  Lo := 0;
+  Hi := 1;
+  ExtLo := True;
+  if R0 < 0 then
+  begin
+    if R1 <= 0 then Exit;
+    Lo := Zero;
+    ExtLo := False;
+  end;
+  if P.Extend in [1, 2] then
+  begin
+    LocalBox(X0, Y0, X1, Y1);
+    N := 0;
+    T := Hi;
+    while not Covers(T) and (N < 64) do
+    begin
+      T := T + 1;
+      Inc(N);
+    end;
+    Hi := T;
+    N := 0;
+    T := Lo;
+    while ExtLo and (N < 64) and not Covers(T) do
+    begin
+      if (R1 > R0) and (Zero > T - 1) then
+      begin
+        T := Zero;
+        ExtLo := False;
+        Break;
+      end;
+      T := T - 1;
+      Inc(N);
+    end;
+    Lo := T;
+  end;
+  Result := Shading(P, '3', Circle(Lo) + ' ' + Circle(Hi), Lo, Hi, ExtLo,
+    True);
+end;
+
+// Sweep gradient (counter-clockwise from the x axis; the stops go from the
+// start angle to the end angle): a shading of Coons patches, sectors of a
+// circle over the region whose colour goes along the angle, split at the
+// angles of the stops (the colour between them is linear in the angle)
+// and every 10 degrees (the arcs are Bezier curves)
+function TPdfColrWriter.Sweep(P: TPixieColrPaint): AnsiString;
+const
+  MaxCoord = 4294967295.0;
+var
+  S0, S1, A0, A1, Rad, X0, Y0, X1, Y1, Cx, Cy, Span, Ang, T, U: Double;
+  Lo, Hi: Double;
+  Angles: array of Double;
+  I, J, K, N, Periods: Integer;
+  Opaque: Boolean;
+  V: TPdfColrValues;
+  Data: TBytes;
+  DPos: Integer;
+  Name, MaskName, Gs: AnsiString;
+
+  // The colour at an angle (degrees)
+  procedure AngleColor(Ang: Double; out C: TPdfColrValues);
+  var
+    Q, I: Integer;
+    U, T, F: Double;
+    C0, C1: TPdfColrValues;
+  begin
+    // The normalized line: 0 at the first stop, 1 at the last
+    U := ((Ang - A0) / (A1 - A0) - S0) / (S1 - S0);
+    if P.Extend = 1 then
+      U := U - Floor(U)
+    else if P.Extend = 2 then
+    begin
+      T := U - 2 * Floor(U / 2);
+      if T > 1 then U := 2 - T else U := T;
+    end;
+    T := S0 + Max(0, Min(1, U)) * (S1 - S0);
+    Q := High(P.Stops);
+    Color(P.Stops[Q].Palette, P.Stops[Q].Alpha, C);
+    if T <= P.Stops[0].Offset then
+    begin
+      Color(P.Stops[0].Palette, P.Stops[0].Alpha, C);
+      Exit;
+    end;
+    for I := 0 to Q - 1 do
+      if (T >= P.Stops[I].Offset) and (T <= P.Stops[I + 1].Offset) and
+         (P.Stops[I + 1].Offset > P.Stops[I].Offset) then
+      begin
+        F := (T - P.Stops[I].Offset) /
+          (P.Stops[I + 1].Offset - P.Stops[I].Offset);
+        Color(P.Stops[I].Palette, P.Stops[I].Alpha, C0);
+        Color(P.Stops[I + 1].Palette, P.Stops[I + 1].Alpha, C1);
+        C[0] := C0[0] + F * (C1[0] - C0[0]);
+        C[1] := C0[1] + F * (C1[1] - C0[1]);
+        C[2] := C0[2] + F * (C1[2] - C0[2]);
+        C[3] := C0[3] + F * (C1[3] - C0[3]);
+        Exit;
+      end;
+  end;
+
+  procedure AddAngle(A: Double);
+  begin
+    if (A > 1e-6) and (A < 360 - 1e-6) and (Length(Angles) < 4000) then
+    begin
+      SetLength(Angles, Length(Angles) + 1);
+      Angles[High(Angles)] := A;
+    end;
+  end;
+
+  procedure PutU(V: Double; Bytes: Integer);
+  var
+    Q: QWord;
+    B: Integer;
+  begin
+    Q := QWord(Round(V));
+    for B := Bytes - 1 downto 0 do
+    begin
+      Data[DPos] := Byte(Q shr (B * 8));
+      Inc(DPos);
+    end;
+  end;
+
+  procedure PutPoint(X, Y: Double);
+  begin
+    PutU(Max(0, Min(1, (X - Lo) / (Hi - Lo))) * MaxCoord, 4);
+    PutU(Max(0, Min(1, (Y - Lo) / (Hi - Lo))) * MaxCoord, 4);
+  end;
+
+  procedure PutColor(const C: TPdfColrValues; Gray: Boolean);
+  begin
+    if Gray then
+      PutU(Max(0, Min(1, C[3])) * 65535, 2)
+    else
+    begin
+      PutU(Max(0, Min(1, C[0])) * 65535, 2);
+      PutU(Max(0, Min(1, C[1])) * 65535, 2);
+      PutU(Max(0, Min(1, C[2])) * 65535, 2);
+    end;
+  end;
+
+  // The patches of the sectors (colours, or the alpha for Gray)
+  function Make(Gray: Boolean): AnsiString;
+  var
+    Q, Z: Integer;
+    Ba, Bb, Kappa, Ax, Ay, Bx, By, C1x, C1y, C2x, C2y: Double;
+    Ca, Cb: TPdfColrValues;
+    Obj: TPixiePdfObject;
+    Space, Dec: AnsiString;
+  begin
+    Q := 1 + 24 * 4;
+    if Gray then Q := Q + 4 * 2 else Q := Q + 4 * 6;
+    SetLength(Data, Q * (Length(Angles) - 1));
+    DPos := 0;
+    for Z := 0 to High(Angles) - 1 do
+    begin
+      Ba := Angles[Z] * Pi / 180;
+      Bb := Angles[Z + 1] * Pi / 180;
+      // Colours just inside the sector (a stop of two colours is a step)
+      AngleColor(Angles[Z] + 1e-4, Ca);
+      AngleColor(Angles[Z + 1] - 1e-4, Cb);
+      Ax := Cx + Rad * Cos(Ba); Ay := Cy + Rad * Sin(Ba);
+      Bx := Cx + Rad * Cos(Bb); By := Cy + Rad * Sin(Bb);
+      Kappa := 4 / 3 * Tan((Bb - Ba) / 4) * Rad;
+      C1x := Ax - Kappa * Sin(Ba); C1y := Ay + Kappa * Cos(Ba);
+      C2x := Bx + Kappa * Sin(Bb); C2y := By - Kappa * Cos(Bb);
+      Data[DPos] := 0;
+      Inc(DPos);
+      // Edges: the centre (degenerate), centre to B, the arc B to A,
+      // A to the centre; corner colours centre(a), centre(b), B, A
+      PutPoint(Cx, Cy); PutPoint(Cx, Cy); PutPoint(Cx, Cy); PutPoint(Cx, Cy);
+      PutPoint(Cx + (Bx - Cx) / 3, Cy + (By - Cy) / 3);
+      PutPoint(Cx + 2 * (Bx - Cx) / 3, Cy + 2 * (By - Cy) / 3);
+      PutPoint(Bx, By);
+      PutPoint(C2x, C2y);
+      PutPoint(C1x, C1y);
+      PutPoint(Ax, Ay);
+      PutPoint(Ax + (Cx - Ax) / 3, Ay + (Cy - Ay) / 3);
+      PutPoint(Ax + 2 * (Cx - Ax) / 3, Ay + 2 * (Cy - Ay) / 3);
+      PutColor(Ca, Gray);
+      PutColor(Cb, Gray);
+      PutColor(Cb, Gray);
+      PutColor(Ca, Gray);
+    end;
+    if Gray then
+    begin
+      Space := '/DeviceGray';
+      Dec := ' 0 1';
+    end
+    else
+    begin
+      Space := '/DeviceRGB';
+      Dec := ' 0 1 0 1 0 1';
+    end;
+    Obj := Canvas.FWriter.AllocObject;
+    Obj.AddEntry('ShadingType', '6');
+    Obj.AddEntry('ColorSpace', Space);
+    Obj.AddEntry('BitsPerCoordinate', '32');
+    Obj.AddEntry('BitsPerComponent', '16');
+    Obj.AddEntry('BitsPerFlag', '8');
+    Obj.AddEntry('Decode', '[' + ColrNum(Lo) + ' ' + ColrNum(Hi) + ' ' +
+      ColrNum(Lo) + ' ' + ColrNum(Hi) + Dec + ']');
+    Obj.SetStream(Data, True);
+    Result := NewName('s');
+    Face.ColrShading := Face.ColrShading + '/' + Result + ' ' +
+      PdfRef(Obj.Id) + ' ';
+  end;
+
+begin
+  Result := '';
+  if not NormalizedStops(P, S0, S1) then Exit;
+  Cx := P.P[0];
+  Cy := P.P[1];
+  A0 := P.P[2] * 180;
+  A1 := P.P[3] * 180;
+  if Abs(A1 - A0) < 1e-6 then Exit;
+  if S1 - S0 < 1e-9 then
+    S1 := S0 + 1e-6;
+  LocalBox(X0, Y0, X1, Y1);
+  Rad := Max(Max(Sqrt(Sqr(X0 - Cx) + Sqr(Y0 - Cy)),
+    Sqrt(Sqr(X1 - Cx) + Sqr(Y0 - Cy))),
+    Max(Sqrt(Sqr(X0 - Cx) + Sqr(Y1 - Cy)),
+    Sqrt(Sqr(X1 - Cx) + Sqr(Y1 - Cy)))) * 1.05 + 2;
+  Lo := Min(Cx, Cy) - Rad * 1.5;
+  Hi := Max(Cx, Cy) + Rad * 1.5;
+  // The angles of the sectors: every 10 degrees and the angles of the
+  // stops (over the periods of the line within the circle)
+  Angles := nil;
+  for K := 0 to 36 do
+    AddAngle(K * 10);
+  Span := (S1 - S0) * (A1 - A0);
+  Periods := 0;
+  if P.Extend in [1, 2] then
+    Periods := Min(200, Ceil(360 / Max(Abs(Span), 1e-3)) + 1);
+  for K := -Periods to Periods do
+    for J := 0 to High(P.Stops) do
+    begin
+      U := (P.Stops[J].Offset - S0) / (S1 - S0);
+      if (P.Extend = 2) and Odd(K) then
+        T := K + 1 - U
+      else
+        T := K + U;
+      Ang := A0 + (S0 + T * (S1 - S0)) * (A1 - A0);
+      AddAngle(Ang);
+    end;
+  // Sorted, with 0 and 360, without duplicates
+  SetLength(Angles, Length(Angles) + 2);
+  Angles[High(Angles) - 1] := 0;
+  Angles[High(Angles)] := 360;
+  for I := 1 to High(Angles) do
+  begin
+    T := Angles[I];
+    J := I - 1;
+    while (J >= 0) and (Angles[J] > T) do
+    begin
+      Angles[J + 1] := Angles[J];
+      Dec(J);
+    end;
+    Angles[J + 1] := T;
+  end;
+  N := 1;
+  for I := 1 to High(Angles) do
+    if Angles[I] - Angles[N - 1] > 1e-3 then
+    begin
+      Angles[N] := Angles[I];
+      Inc(N);
+    end;
+  Angles[N - 1] := 360;
+  SetLength(Angles, N);
+  Opaque := True;
+  for J := 0 to High(P.Stops) do
+  begin
+    Color(P.Stops[J].Palette, P.Stops[J].Alpha, V);
+    if V[3] < 0.999 then Opaque := False;
+  end;
+  Name := Make(False);
+  if Opaque then
+    Exit('/' + Name + ' sh'#10);
+  MaskName := Make(True);
+  Gs := NewName('g');
+  Face.ColrExtGState := Face.ColrExtGState + '/' + Gs +
+    ' << /SMask << /Type /Mask /S /Luminosity /G ' +
+    PdfRef(FormObj('/' + MaskName + ' sh'#10, True, True).Id) + ' >> >> ';
+  Result := 'q /' + Gs + ' gs /' + Name + ' sh Q'#10;
+end;
+
+// Composite modes of COLR: Porter-Duff modes by alpha masks, the others
+// by the blend modes of PDF (plus by screen), in an isolated group
+function TPdfColrWriter.Composite(P: TPixieColrPaint): AnsiString;
+const
+  Blends: array[12..27] of AnsiString = ('Screen', 'Screen', 'Overlay',
+    'Darken', 'Lighten', 'ColorDodge', 'ColorBurn', 'HardLight', 'SoftLight',
+    'Difference', 'Exclusion', 'Multiply', 'Hue', 'Saturation', 'Color',
+    'Luminosity');
+var
+  Src, Dst, Gs: AnsiString;
+begin
+  Src := Paint(P.Children[0]);
+  Dst := Paint(P.Children[1]);
+  case P.Mode of
+    0: Result := '';
+    1: Result := Src;
+    2: Result := Dst;
+    3: Result := Dst + Src;
+    4: Result := Src + Dst;
+    5: Result := Masked(Src, Dst, False);
+    6: Result := Masked(Dst, Src, False);
+    7: Result := Masked(Src, Dst, True);
+    8: Result := Masked(Dst, Src, True);
+    9: Result := Dst + Masked(Src, Dst, False);
+    10: Result := Src + Masked(Dst, Src, False);
+    11: Result := Masked(Src, Dst, True) + Masked(Dst, Src, True);
+    12..27:
+      begin
+        Result := Dst;
+        if Src <> '' then
+        begin
+          Gs := NewName('g');
+          Face.ColrExtGState := Face.ColrExtGState + '/' + Gs + ' << /BM /' +
+            Blends[P.Mode] + ' >> ';
+          Result := Result + 'q /' + Gs + ' gs /' + Form(Src) + ' Do Q'#10;
+        end;
+      end;
+  else
+    Result := Dst + Src;
+  end;
+  if (P.Mode >= 5) and (Result <> '') then
+    Result := 'q /' + Form(Result) + ' Do Q'#10;
+end;
+
+function TPdfColrWriter.Paint(P: TPixieColrPaint): AnsiString;
+var
+  I: Integer;
+  V: TPdfColrValues;
+  Saved: TPdfColrMatrix;
+  M: TPdfColrMatrix;
+  Child: AnsiString;
+begin
+  Result := '';
+  if P = nil then Exit;
+  case P.Kind of
+    cpkLayers:
+      for I := 0 to High(P.Children) do
+        Result := Result + Paint(P.Children[I]);
+    cpkSolid:
+      if Color(P.Palette, P.Alpha, V) then
+      begin
+        Result := 'q ' + AlphaState(V[3]);
+        // The colour of the text: the fill colour the glyph is drawn with
+        if P.Palette <> $FFFF then
+          Result := Result + ColrNum(V[0]) + ' ' + ColrNum(V[1]) + ' ' +
+            ColrNum(V[2]) + ' rg ';
+        Result := Result + FillRect + 'Q'#10;
+      end;
+    cpkLinear:
+      Result := Linear(P);
+    cpkRadial:
+      Result := Radial(P);
+    cpkSweep:
+      Result := Sweep(P);
+    cpkGlyph:
+      begin
+        Child := Paint(P.Children[0]);
+        if Child <> '' then
+        begin
+          Canvas.RegisterFontUsedGlyph(Font, P.Glyph, 0);
+          Result := 'q BT /C ' + AnsiString(IntToStr(Font.TtFont.UnitsPerEm)) +
+            ' Tf 7 Tr <' + AnsiString(IntToHex(P.Glyph, 4)) + '> Tj ET'#10 +
+            Child + 'Q'#10;
+        end;
+      end;
+    cpkClip:
+      begin
+        Child := Paint(P.Children[0]);
+        if Child <> '' then
+          Result := 'q ' + ColrNum(P.P[0]) + ' ' + ColrNum(P.P[1]) + ' ' +
+            ColrNum(P.P[2] - P.P[0]) + ' ' + ColrNum(P.P[3] - P.P[1]) +
+            ' re W n'#10 + Child + 'Q'#10;
+      end;
+    cpkTransform:
+      begin
+        Saved := Acc;
+        for I := 0 to 5 do
+          M[I] := P.P[I];
+        Acc := ColrMul(M, Acc);
+        Child := Paint(P.Children[0]);
+        Acc := Saved;
+        if Child <> '' then
+          Result := 'q ' + ColrNum(M[0]) + ' ' + ColrNum(M[1]) + ' ' +
+            ColrNum(M[2]) + ' ' + ColrNum(M[3]) + ' ' + ColrNum(M[4]) + ' ' +
+            ColrNum(M[5]) + ' cm'#10 + Child + 'Q'#10;
+      end;
+    cpkComposite:
+      Result := Composite(P);
+  end;
+end;
+
+// The colour glyph of a glyph of a font whose colour glyphs are drawn, nil
+// if the glyph is not one: COLR version 1 where the view draws it, else
+// the layers of version 0. A glyph whose gradients take the colour of the
+// text has a form for each colour of text.
+function TPixiePdfCanvas.ColorGlyph(Font: TPixiePdfFontInfo;
+  GlyphId: UInt16; Fg: TPixieWebColor): TPixiePdfColorGlyph;
+var
+  Face: TPixiePdfFontFace;
+  Key: UInt64;
+  Root, L, G, S: TPixieColrPaint;
+  Layers: TPixieColrLayers;
+  W: TPdfColrWriter;
+  Content: AnsiString;
+  Img: TPixiePdfImageInfo;
+  Marker: TPixiePdfColorGlyph;
+  I: Integer;
+begin
+  Face := Font.Face;
+  if Face.ColorGlyphs = nil then
+    Face.ColorGlyphs := TObjectDictionary<UInt64, TPixiePdfColorGlyph>.Create(
+      [doOwnsValues]);
+  Key := GlyphId;
+  if Face.ColorGlyphs.TryGetValue(Key, Result) then
+  begin
+    if (Result = nil) or not Result.ColorDependent then Exit;
+    Key := GlyphId or (UInt64(Fg.Red) shl 16) or (UInt64(Fg.Green) shl 24) or
+      (UInt64(Fg.Blue) shl 32) or (UInt64(1) shl 40);
+    if Face.ColorGlyphs.TryGetValue(Key, Result) then Exit;
+  end;
+  Result := nil;
+  Root := nil;
+  if FMatcher.ColorGlyphs >= 1 then
+    Root := Face.TtFont.GetColrPaint(GlyphId);
+  if (Root = nil) and Face.TtFont.GetColrLayers(GlyphId, Layers) then
+  begin
+    // Version 0: layers of glyphs filled with a colour
+    Root := TPixieColrPaint.Create;
+    Root.Kind := cpkLayers;
+    SetLength(Root.Children, Length(Layers));
+    for I := 0 to High(Layers) do
+    begin
+      L := TPixieColrPaint.Create;
+      L.Kind := cpkGlyph;
+      L.Glyph := Layers[I].Glyph;
+      S := TPixieColrPaint.Create;
+      S.Kind := cpkSolid;
+      S.Palette := Layers[I].Palette;
+      S.Alpha := 1;
+      SetLength(L.Children, 1);
+      L.Children[0] := S;
+      Root.Children[I] := L;
+    end;
+  end;
+  if Root = nil then
+  begin
+    Face.ColorGlyphs.AddOrSetValue(Key, nil);
+    Exit;
+  end;
+  W := TPdfColrWriter.Create;
+  try
+    W.Canvas := Self;
+    W.Font := Font;
+    W.Face := Face;
+    W.Fg := Fg;
+    if Root.Kind = cpkClip then
+    begin
+      W.Region[0] := Root.P[0]; W.Region[1] := Root.P[1];
+      W.Region[2] := Root.P[2]; W.Region[3] := Root.P[3];
+    end
+    else
+    begin
+      // Without a clip box the view does not clip the glyph: the box of
+      // the font with a margin of an em for the transforms
+      I := Face.TtFont.UnitsPerEm;
+      W.Region[0] := Face.TtFont.BBoxXMin - I;
+      W.Region[1] := Face.TtFont.BBoxYMin - I;
+      W.Region[2] := Face.TtFont.BBoxXMax + I;
+      W.Region[3] := Face.TtFont.BBoxYMax + I;
+    end;
+    W.Acc[0] := 1; W.Acc[1] := 0; W.Acc[2] := 0;
+    W.Acc[3] := 1; W.Acc[4] := 0; W.Acc[5] := 0;
+    Content := W.Paint(Root);
+    Result := TPixiePdfColorGlyph.Create;
+    Result.Obj := FWriter.AllocObject;
+    Result.Obj.AddEntry('Type', '/XObject');
+    Result.Obj.AddEntry('Subtype', '/Form');
+    Result.Obj.AddEntry('BBox', PdfRect(W.Region[0], W.Region[1],
+      W.Region[2], W.Region[3]));
+    Result.Obj.SetStream(TEncoding.ASCII.GetBytes(string(Content)), True);
+    Face.ColrForms.Add(Result.Obj);
+    Img := TPixiePdfImageInfo.Create;
+    Img.PdfName := AllocImageName;
+    Img.ObjId := Result.Obj.Id;
+    FImages.Add(Img);
+    Result.Info := Img;
+    if W.UsesFg and (Key = GlyphId) then
+    begin
+      Marker := TPixiePdfColorGlyph.Create;
+      Marker.ColorDependent := True;
+      Face.ColorGlyphs.AddOrSetValue(GlyphId, Marker);
+      Key := GlyphId or (UInt64(Fg.Red) shl 16) or (UInt64(Fg.Green) shl 24) or
+        (UInt64(Fg.Blue) shl 32) or (UInt64(1) shl 40);
+    end;
+    Face.ColorGlyphs.AddOrSetValue(Key, Result);
+  finally
+    W.Free;
+    Root.Free;
+  end;
+end;
+
+// The form of a colour glyph at the glyph origin, scaled from units of the
+// font to the size of the text (slanted for synthetic oblique), with the
+// colour of the text as fill colour. The text of the glyph is the glyph
+// itself, drawn invisible (as the text of scans): the glyphs of the layers
+// have no text (an empty ActualText).
+procedure TPixiePdfCanvas.DrawColorGlyph(Font: TPixiePdfFontInfo;
+  CG: TPixiePdfColorGlyph; GlyphId: UInt16; X, BaselineY: Single;
+  const Fg: TPixieWebColor);
+var
+  K, Skew: Single;
+begin
+  K := Font.FontSize * 72.0 / 96.0 / Font.TtFont.UnitsPerEm;
+  Skew := 0;
+  if Font.SyntheticOblique then
+    Skew := K * PdfObliqueSkew;
+  // The mode of rendering text belongs to the graphics state: restored
+  EmitLn('q BT /' + FacePageName(Font.Face, 0) + ' ' +
+    PdfFloat(Font.FontSize * 72.0 / 96.0) + ' Tf 3 Tr');
+  if Font.SyntheticOblique then
+    EmitLn('1 0 ' + PdfFloat(PdfObliqueSkew) + ' 1 ' + PdfFloat(PxToPt(X)) +
+      ' ' + PdfFloat(PxToY(BaselineY)) + ' Tm')
+  else
+    EmitLn(PdfFloat(PxToPt(X)) + ' ' + PdfFloat(PxToY(BaselineY)) + ' Td');
+  EmitLn('<' + AnsiString(IntToHex(GlyphId, 4)) + '> Tj ET Q');
+  EmitLn('/Span << /ActualText <FEFF> >> BDC');
+  EmitLn('q ' + PdfFloat(Fg.Red / 255) + ' ' + PdfFloat(Fg.Green / 255) +
+    ' ' + PdfFloat(Fg.Blue / 255) + ' rg ' + PdfFloat(K) + ' 0 ' +
+    PdfFloat(Skew) + ' ' + PdfFloat(K) + ' ' + PdfFloat(PxToPt(X)) + ' ' +
+    PdfFloat(PxToY(BaselineY)) + ' cm /' +
+    TPixiePdfImageInfo(CG.Info).PdfName + ' Do Q');
+  EmitLn('EMC');
+end;
+
+// The resources of the forms of the colour glyphs of a face, once its font
+// object is known: the font (as /C) and the states, shadings and groups
+// of the paints
+procedure TPixiePdfCanvas.BuildColorGlyphs(Face: TPixiePdfFontFace);
+var
+  Res: TPixiePdfObject;
+  I: Integer;
+begin
+  if Face.ColrForms.Count = 0 then Exit;
+  Res := FWriter.AllocObject;
+  Res.AddEntry('Font', '<< /C ' + PdfRef(Face.Type0ObjId) + ' >>');
+  if Face.ColrExtGState <> '' then
+    Res.AddEntry('ExtGState', '<< ' + Face.ColrExtGState + '>>');
+  if Face.ColrShading <> '' then
+    Res.AddEntry('Shading', '<< ' + Face.ColrShading + '>>');
+  if Face.ColrXObject <> '' then
+    Res.AddEntry('XObject', '<< ' + Face.ColrXObject + '>>');
+  for I := 0 to Face.ColrForms.Count - 1 do
+    Face.ColrForms[I].AddEntry('Resources', PdfRef(Res.Id));
+end;
+
+// A run of glyphs of a font (Hex: the codes of a TJ array) on the baseline
+procedure TPixiePdfCanvas.EmitTextRun(RunFont: TPixiePdfFontInfo;
+  RunPage: Integer; const Hex: AnsiString; RunStartX, BaselineY: Single;
+  const Color: TPixieWebColor);
+var
+  Pt, StrokeW, X0, Y0: Single;
+  {$IFDEF DARWIN}
+  Ratio: Single;
+  {$ENDIF}
+begin
+  if Hex = '' then Exit;
+  Pt := RunFont.FontSize * 72.0 / 96.0;
+  X0 := PxToPt(RunStartX);
+  Y0 := PxToY(BaselineY);
+  if RunFont.SyntheticBold then
+  begin
+    // Fill and stroke the glyphs with the text colour. The stroke is a
+    // parameter of the text: the text stays text (selectable, same
+    // glyphs of the same font) and stays sharp at any zoom. q/Q keep the
+    // rendering mode, the line width and the character spacing to this
+    // run. The stroke is as thick as the view makes the glyphs:
+    {$IF DEFINED(MSWINDOWS)}
+    // DirectWrite grows the outline by 1/50 em to the right and upwards
+    // (measured): a stroke of that width, moved by half of it so that
+    // the left side and the baseline stay; each glyph is wider by
+    // BoldAdvance (character spacing)
+    StrokeW := Pt / 50;
+    X0 := X0 + StrokeW / 2;
+    Y0 := Y0 + StrokeW / 2;
+    {$ELSEIF NOT DEFINED(DARWIN)}
+    // FreeType (FT_GlyphSlot_Embolden in cairo, the same in the FreeType
+    // engine of Qt) grows the outline by 1/24 em to the right and upwards
+    // (measured with GTK2 and Qt5): a stroke of that width, moved by half
+    // of it so that the left side and the baseline stay; advances do not
+    // change, as in the view (HarfBuzz advances)
+    StrokeW := Pt / 24;
+    X0 := X0 + StrokeW / 2;
+    Y0 := Y0 + StrokeW / 2;
+    {$ELSE}
+    // as the Core Graphics canvas (SyntheticBoldWidth, as in Chrome and
+    // Skia): 1/24 of the font size up to 9px, 1/32 from 36px, in between
+    // linearly; advances do not change, as in the view
+    if RunFont.FontSize <= 9 then
+      Ratio := 1 / 24
+    else if RunFont.FontSize >= 36 then
+      Ratio := 1 / 32
+    else
+      Ratio := 1 / 24 + (RunFont.FontSize - 9) / (36 - 9) *
+        (1 / 32 - 1 / 24);
+    StrokeW := Pt * Ratio;
+    {$ENDIF}
+    EmitLn('q');
+    SetPdfColor(Color, False);
+    EmitLn(PdfFloat(StrokeW) + ' w');
+    EmitLn('1 j');
+  end;
+  EmitLn('BT');
+  EmitLn('/' + FacePageName(RunFont.Face, RunPage) + ' ' + PdfFloat(Pt) +
+    ' Tf');
+  if RunFont.SyntheticBold then
+  begin
+    EmitLn('2 Tr');
+    if RunFont.BoldAdvance > 0 then
+      EmitLn(PdfFloat(PxToPt(RunFont.BoldAdvance)) + ' Tc');
+  end;
+  if RunFont.SyntheticOblique then
+    // Slanted around the baseline, as the view slants the glyphs
+    EmitLn('1 0 ' + PdfFloat(PdfObliqueSkew) + ' 1 ' + PdfFloat(X0) +
+      ' ' + PdfFloat(Y0) + ' Tm')
+  else
+    EmitLn(PdfFloat(X0) + ' ' + PdfFloat(Y0) + ' Td');
+  // Hex: glyph codes and the kerning between them (a TJ array)
+  EmitLn('[<' + Hex + '>] TJ');
+  EmitLn('ET');
+  if RunFont.SyntheticBold then
+    EmitLn('Q');
+end;
+
 procedure TPixiePdfCanvas.DrawText(const Text: string;
   Handle: TPixieFontHandle; Color: TPixieWebColor;
   X, Y, W, H: Single);
 
   procedure FlushRun(RunFont: TPixiePdfFontInfo; RunPage: Integer;
     const Hex: AnsiString; RunStartX, BaselineY: Single);
-  var
-    Pt, StrokeW, X0, Y0: Single;
-    {$IFNDEF MSWINDOWS}
-    Ratio: Single;
-    {$ENDIF}
   begin
-    if Hex = '' then Exit;
-    Pt := RunFont.FontSize * 72.0 / 96.0;
-    X0 := PxToPt(RunStartX);
-    Y0 := PxToY(BaselineY);
-    if RunFont.SyntheticBold then
-    begin
-      // Fill and stroke the glyphs with the text colour. The stroke is a
-      // parameter of the text: the text stays text (selectable, same
-      // glyphs of the same font) and stays sharp at any zoom. q/Q keep the
-      // rendering mode, the line width and the character spacing to this
-      // run. The stroke is as thick as the view makes the glyphs:
-      {$IFDEF MSWINDOWS}
-      // DirectWrite grows the outline by 1/50 em to the right and upwards
-      // (measured): a stroke of that width, moved by half of it so that
-      // the left side and the baseline stay; each glyph is wider by
-      // BoldAdvance (character spacing)
-      StrokeW := Pt / 50;
-      X0 := X0 + StrokeW / 2;
-      Y0 := Y0 + StrokeW / 2;
-      {$ELSE}
-      // as in Chrome (Skia), 1/24 of the font size up to 9px, 1/32 from
-      // 36px, in between linearly; advances do not change, as in the view
-      if RunFont.FontSize <= 9 then
-        Ratio := 1 / 24
-      else if RunFont.FontSize >= 36 then
-        Ratio := 1 / 32
-      else
-        Ratio := 1 / 24 + (RunFont.FontSize - 9) / (36 - 9) *
-          (1 / 32 - 1 / 24);
-      StrokeW := Pt * Ratio;
-      {$ENDIF}
-      EmitLn('q');
-      SetPdfColor(Color, False);
-      EmitLn(PdfFloat(StrokeW) + ' w');
-      EmitLn('1 j');
-    end;
-    EmitLn('BT');
-    EmitLn('/' + FacePageName(RunFont.Face, RunPage) + ' ' + PdfFloat(Pt) +
-      ' Tf');
-    if RunFont.SyntheticBold then
-    begin
-      EmitLn('2 Tr');
-      if RunFont.BoldAdvance > 0 then
-        EmitLn(PdfFloat(PxToPt(RunFont.BoldAdvance)) + ' Tc');
-    end;
-    if RunFont.SyntheticOblique then
-      // Slanted around the baseline, as the view slants the glyphs
-      EmitLn('1 0 ' + PdfFloat(PdfObliqueSkew) + ' 1 ' + PdfFloat(X0) +
-        ' ' + PdfFloat(Y0) + ' Tm')
-    else
-      EmitLn(PdfFloat(X0) + ' ' + PdfFloat(Y0) + ' Td');
-    // Hex: glyph codes and the kerning between them (a TJ array)
-    EmitLn('[<' + Hex + '>] TJ');
-    EmitLn('ET');
-    if RunFont.SyntheticBold then
-      EmitLn('Q');
+    EmitTextRun(RunFont, RunPage, Hex, RunStartX, BaselineY, Color);
   end;
 
 var
-  Info, CurFont, Fallback: TPixiePdfFontInfo;
-  Scale, TextY, CurX, RunStartX, GlyphW: Single;
+  Info, CurFont: TPixiePdfFontInfo;
+  Scale, TextY, CurX, RunStartX, GlyphW, Asc: Single;
   I, Len: Integer;
   Codepoint: UInt32;
   GlyphId: UInt16;
@@ -2370,13 +4154,55 @@ var
   Code, Page, CurPage, Kern: Integer;
   PrevGlyph: UInt16;
   KernAdjust, Cancel: Single;
+  CG: TPixiePdfColorGlyph;
+  Start, K: Integer;
+  Sh: TPixiePdfShaped;
 begin
   if Handle = 0 then Exit;
+  // Off the page (only where no matrix moved the coordinates)
+  if FHasTextBand and (FMatrixLevel < 0) and
+     ((Y >= FTextBandBottom) or (Y + H <= FTextBandTop)) then
+    Exit;
   Info := TPixiePdfFontInfo(Handle);
   if Info.TtFont = nil then Exit;
 
   Scale := Info.FontSize / Info.TtFont.UnitsPerEm;
-  TextY := Y + Info.TtFont.Ascent * Scale;
+  // The baseline where the view puts it
+  case FMatcher.Baseline of
+    pvbMetrics:
+      TextY := Y + Info.Metrics.Ascent;
+    pvbLine:
+      begin
+        // The top of the line of the faces of the text
+        Asc := 0;
+        I := 1;
+        Len := Length(Text);
+        while I <= Len do
+        begin
+          Start := I;
+          Codepoint := ReadUtf8Char(Text, I);
+          if Codepoint = 0 then Break;
+          Sh := ShapedSequence(Info, Text, Start, I);
+          if Sh <> nil then
+          begin
+            for K := 0 to High(Sh.Glyphs) do
+              if Sh.Glyphs[K].Font.RunAscent > Asc then
+                Asc := Sh.Glyphs[K].Font.RunAscent;
+            Continue;
+          end;
+          if IsVariationSelector(Codepoint) then
+            Continue;
+          UseFont := FontForChar(Info, Codepoint, PeekUtf8Char(Text, I));
+          if UseFont.RunAscent > Asc then
+            Asc := UseFont.RunAscent;
+        end;
+        if Asc = 0 then
+          Asc := Info.RunAscent;
+        TextY := Y + Asc;
+      end;
+  else
+    TextY := Y + Info.TtFont.Ascent * Scale;
+  end;
 
   SetPdfColor(Color, True);
 
@@ -2391,21 +4217,26 @@ begin
   Len := Length(Text);
   while I <= Len do
   begin
+    Start := I;
     Codepoint := ReadUtf8Char(Text, I);
     if Codepoint = 0 then Break;
-
-    // Determine which font to use for this character
-    GlyphId := Info.TtFont.CharToGlyph(Codepoint);
-    if (GlyphId = 0) then
+    // An emoji sequence: its glyphs as the view draws them
+    Sh := ShapedSequence(Info, Text, Start, I);
+    if Sh <> nil then
     begin
-      Fallback := FindFallbackFontInfo(Info, Codepoint);
-      if Fallback <> nil then
-        UseFont := Fallback
-      else
-        UseFont := Info;
-    end
-    else
-      UseFont := Info;
+      FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
+      HexStr := '';
+      DrawShaped(Sh, Copy(Text, Start, I - Start), CurX, TextY, Color);
+      CurX := CurX + Sh.Width;
+      RunStartX := CurX;
+      PrevGlyph := 0;
+      Cancel := 0;
+      Continue;
+    end;
+
+    if IsVariationSelector(Codepoint) then
+      Continue;
+    UseFont := FontForChar(Info, Codepoint, PeekUtf8Char(Text, I));
 
     // Font changed — flush the accumulated run
     if UseFont <> CurFont then
@@ -2414,6 +4245,7 @@ begin
       HexStr := '';
       RunStartX := CurX;
       CurFont := UseFont;
+      CurPage := 0;
       PrevGlyph := 0;
       Cancel := 0;
     end;
@@ -2436,12 +4268,30 @@ begin
       CurX := CurX + Kern * (CurFont.FontSize / CurFont.TtFont.UnitsPerEm);
       // In thousandths of the font size, subtracted from the position
       KernAdjust := KernAdjust - Kern * 1000 / CurFont.TtFont.UnitsPerEm;
+      if HexStr = '' then
+        RunStartX := CurX;
     end;
     GlyphW := CurFont.TtFont.GetGlyphWidth(GlyphId) *
       (CurFont.FontSize / CurFont.TtFont.UnitsPerEm);
-    if FFontEmbedding = pfeNone then
+    // A colour glyph: drawn by itself, the run goes on after it
+    if CurFont.Face.Colr then
     begin
-      // Not embedded: one-byte code in a code page of the font
+      CG := ColorGlyph(CurFont, GlyphId, Color);
+      if CG <> nil then
+      begin
+        FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
+        HexStr := '';
+        DrawColorGlyph(CurFont, CG, GlyphId, CurX, TextY, Color);
+        CurX := CurX + GlyphW;
+        RunStartX := CurX;
+        Cancel := 0;
+        Continue;
+      end;
+    end;
+    if not FaceEmbedded(CurFont.Face) or CurFont.Face.Bitmaps then
+    begin
+      // Not embedded, or colour bitmaps (Type 3): one-byte code in a code
+      // page of the font
       Code := SimpleFontCode(CurFont.Face, Codepoint, Page);
       if Page <> CurPage then
       begin
@@ -2983,6 +4833,8 @@ begin
   // This method emits the raw cm operator; the caller is responsible
   // for coordinate conversion if needed. SVG rendering uses SvgToPdf
   // which handles its own coordinate system.
+  if (FMatrixLevel < 0) or (FStateLevel < FMatrixLevel) then
+    FMatrixLevel := FStateLevel;
   EmitLn(PdfFloat(A) + ' ' + PdfFloat(B) + ' ' +
          PdfFloat(C) + ' ' + PdfFloat(D) + ' ' +
          PdfFloat(PxToPt(E)) + ' ' + PdfFloat(PxToY(F)) + ' cm');
