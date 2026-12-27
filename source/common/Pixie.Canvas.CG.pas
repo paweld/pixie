@@ -27,6 +27,10 @@ type
     // Bold asked for but the face is much lighter: width of the stroke
     // drawn around the glyphs (synthetic bold, as browsers do), else 0
     BoldStroke: Single;
+    // The families of its CSS font-family list and the emoji font of the
+    // system: runs of the text are drawn in the first family that has
+    // their characters (PixieFamilyRuns), as browsers draw them
+    Families: TPixieCTFamilies;
     destructor Destroy; override;
   end;
 
@@ -321,20 +325,82 @@ begin
     Result := Size * (1 / 24 + (Size - 9) / (36 - 9) * (1 / 32 - 1 / 24));
 end;
 
+// Whether the family is there: a font loaded from memory or a family of
+// the system (Core Text gives a font for any name)
 function CheckCGFont(const Name: string): Boolean;
+begin
+  Result := (FindMemFont(Name, 400, False) <> nil) or
+    PixieCTSystemHasFamily(Name);
+end;
+
+// The Core Text font of a family for the weight, style and size; BoldStroke:
+// the synthetic bold the face needs, else 0
+function CreateCGFamilyFont(const Family: string;
+  const Descr: TPixieFontDescription; out BoldStroke: Single): CTFontRef;
 var
   CFName: CFStringRef;
-  Font: CTFontRef;
+  StyledFont: CTFontRef;
+  TraitValue, TraitMask: CTFontSymbolicTraits;
+  MemFont: TPixieCGMemFont;
 begin
-  if FindMemFont(Name, 400, False) <> nil then
-    Exit(True);
-  CFName := CFStringCreateWithCString(nil,
-    PAnsiChar(Name), kCFStringEncodingUTF8);
-  Font := CTFontCreateWithName(CFName, 12, nil);
+  BoldStroke := 0;
+  // A font loaded from memory (@font-face): the face nearest to the weight
+  // and style asked for, without synthetic bold or italic (as in the PDF)
+  MemFont := FindMemFont(Family, Descr.Weight, Descr.Style = fstItalic);
+  if MemFont <> nil then
+  begin
+    Result := CTFontCreateWithGraphicsFont(MemFont.Font, Descr.Size,
+      nil, nil);
+    // Synthetic bold when the weight asked for is more than 200 above the
+    // weight of the face, as in Chrome and in the PDF
+    if Descr.Weight > MemFont.Weight + 200 then
+      BoldStroke := SyntheticBoldWidth(Descr.Size);
+    Exit;
+  end;
+
+  if Family <> '' then
+    CFName := CFStringCreateWithCString(nil,
+      PAnsiChar(Family), kCFStringEncodingUTF8)
+  else
+    CFName := CFStringCreateWithCString(nil,
+      'Helvetica', kCFStringEncodingUTF8);
+
+  Result := CTFontCreateWithName(CFName, Descr.Size, nil);
   CFRelease(CFName);
-  Result := Font <> nil;
-  if Result then
-    CFRelease(Font);
+
+  // Apply bold/italic traits if needed
+  TraitValue := 0;
+  TraitMask := 0;
+
+  if Descr.Weight >= 700 then
+  begin
+    TraitValue := TraitValue or kCTFontTraitBold;
+    TraitMask := TraitMask or kCTFontTraitBold;
+  end;
+
+  if Descr.Style = fstItalic then
+  begin
+    TraitValue := TraitValue or kCTFontTraitItalic;
+    TraitMask := TraitMask or kCTFontTraitItalic;
+  end;
+
+  if (TraitMask <> 0) and (Result <> nil) then
+  begin
+    StyledFont := CTFontCreateCopyWithSymbolicTraits(
+      Result, 0, nil, TraitValue, TraitMask);
+    if StyledFont <> nil then
+    begin
+      CFRelease(Result);
+      Result := StyledFont;
+    end;
+    // If CTFontCreateCopyWithSymbolicTraits returns nil (font doesn't
+    // have the requested trait), keep the base font.
+  end;
+  // Bold asked for (700 and more, more than 200 above a regular face)
+  // and the family has no bold face: synthetic bold
+  if (Descr.Weight > 600) and (Result <> nil) and
+     (CTFontGetSymbolicTraits(Result) and kCTFontTraitBold = 0) then
+    BoldStroke := SyntheticBoldWidth(Descr.Size);
 end;
 
 // ---------------------------------------------------------------------------
@@ -347,6 +413,7 @@ begin
     CFRelease(SmallFont);
   if Font <> nil then
     CFRelease(Font);
+  Families.Free;
   inherited;
 end;
 
@@ -1090,12 +1157,13 @@ function TPixieCGCanvas.CreateFont(
   out Metrics: TPixieFontMetrics): TPixieFontHandle;
 var
   Info: TPixieCGFont;
-  CFName: CFStringRef;
-  BaseFont, StyledFont: CTFontRef;
-  TraitValue, TraitMask: CTFontSymbolicTraits;
+  BaseFont: CTFontRef;
   Ascent, Descent, Leading: CGFloat;
   ResolvedFamily: string;
-  MemFont: TPixieCGMemFont;
+  Names: TPixieStringArray;
+  Fonts: array of Pointer;
+  I: Integer;
+  Stroke: Single;
 begin
   Result := 0;
   Info := TPixieCGFont.Create;
@@ -1103,64 +1171,22 @@ begin
 
   // Resolve CSS font-family list
   ResolvedFamily := PixieResolveFontFamily(Descr.Family, CheckCGFont);
-  // A font loaded from memory (@font-face): the face nearest to the weight
-  // and style asked for, without synthetic bold or italic (as in the PDF)
-  MemFont := FindMemFont(ResolvedFamily, Descr.Weight,
-    Descr.Style = fstItalic);
-  if MemFont <> nil then
+  BaseFont := CreateCGFamilyFont(ResolvedFamily, Descr, Info.BoldStroke);
+
+  // The other families of the list, for the characters this one has not,
+  // and the families of runs of emoji presentation
+  Names := PixieResolveFontFamilies(Descr.Family, CheckCGFont);
+  if (Length(Names) > 0) and (BaseFont <> nil) then
   begin
-    BaseFont := CTFontCreateWithGraphicsFont(MemFont.Font, Descr.Size,
-      nil, nil);
-    // Synthetic bold when the weight asked for is more than 200 above the
-    // weight of the face, as in Chrome and in the PDF
-    if Descr.Weight > MemFont.Weight + 200 then
-      Info.BoldStroke := SyntheticBoldWidth(Descr.Size);
-  end
-  else
-  begin
-    if ResolvedFamily <> '' then
-      CFName := CFStringCreateWithCString(nil,
-        PAnsiChar(ResolvedFamily), kCFStringEncodingUTF8)
-    else
-      CFName := CFStringCreateWithCString(nil,
-        'Helvetica', kCFStringEncodingUTF8);
-
-    BaseFont := CTFontCreateWithName(CFName, Descr.Size, nil);
-    CFRelease(CFName);
-
-    // Apply bold/italic traits if needed
-    TraitValue := 0;
-    TraitMask := 0;
-
-    if Descr.Weight >= 700 then
-    begin
-      TraitValue := TraitValue or kCTFontTraitBold;
-      TraitMask := TraitMask or kCTFontTraitBold;
-    end;
-
-    if Descr.Style = fstItalic then
-    begin
-      TraitValue := TraitValue or kCTFontTraitItalic;
-      TraitMask := TraitMask or kCTFontTraitItalic;
-    end;
-
-    if (TraitMask <> 0) and (BaseFont <> nil) then
-    begin
-      StyledFont := CTFontCreateCopyWithSymbolicTraits(
-        BaseFont, 0, nil, TraitValue, TraitMask);
-      if StyledFont <> nil then
-      begin
-        CFRelease(BaseFont);
-        BaseFont := StyledFont;
-      end;
-      // If CTFontCreateCopyWithSymbolicTraits returns nil (font doesn't
-      // have the requested trait), keep the base font.
-    end;
-    // Bold asked for (700 and more, more than 200 above a regular face)
-    // and the family has no bold face: synthetic bold
-    if (Descr.Weight > 600) and (BaseFont <> nil) and
-       (CTFontGetSymbolicTraits(BaseFont) and kCTFontTraitBold = 0) then
-      Info.BoldStroke := SyntheticBoldWidth(Descr.Size);
+    Names[0] := ResolvedFamily;
+    SetLength(Fonts, Length(Names));
+    Fonts[0] := BaseFont;
+    for I := 1 to High(Names) do
+      Fonts[I] := CreateCGFamilyFont(Names[I], Descr, Stroke);
+    Info.Families := TPixieCTFamilies.Create(Names, Fonts);
+    for I := 1 to High(Fonts) do
+      if Fonts[I] <> nil then
+        CFRelease(Fonts[I]);
   end;
 
   Info.Font := BaseFont;
@@ -1297,8 +1323,8 @@ begin
 
   if Info.SmallCaps then
   begin
-    AttrStr := BuildSmallCapsAttrString(Text,
-      Info.Font, Info.SmallFont, nil, nil);
+    AttrStr := PixieCTApplyFamilies(BuildSmallCapsAttrString(Text,
+      Info.Font, Info.SmallFont, nil, nil), Text, Info.Families);
     if AttrStr = nil then Exit;
     try
       Line := CTLineCreateWithAttributedString(AttrStr);
@@ -1324,6 +1350,7 @@ begin
     CFDictionarySetValue(Attrs, kCTFontAttributeName, Info.Font);
 
     AttrStr := CFAttributedStringCreate(nil, CFText, Attrs);
+    AttrStr := PixieCTApplyFamilies(AttrStr, Text, Info.Families);
     CFRelease(Attrs);
     if AttrStr = nil then Exit;
     try
@@ -1381,9 +1408,9 @@ begin
 
   if Info.SmallCaps then
   begin
-    AttrStr := BuildSmallCapsAttrString(Text,
+    AttrStr := PixieCTApplyFamilies(BuildSmallCapsAttrString(Text,
       Info.Font, Info.SmallFont,
-      kCTForegroundColorAttributeName, CGColor_);
+      kCTForegroundColorAttributeName, CGColor_), Text, Info.Families);
     CGColorRelease(CGColor_);
     if AttrStr = nil then Exit;
     try
@@ -1424,6 +1451,7 @@ begin
     CFDictionarySetValue(Attrs, kCTForegroundColorAttributeName, CGColor_);
 
     AttrStr := CFAttributedStringCreate(nil, CFText, Attrs);
+    AttrStr := PixieCTApplyFamilies(AttrStr, Text, Info.Families);
     CFRelease(Attrs);
     CGColorRelease(CGColor_);
     if AttrStr = nil then Exit;
@@ -1503,6 +1531,7 @@ begin
     CFDictionarySetValue(Attrs, kCTForegroundColorAttributeName, CGColor_);
 
     AttrStr := CFAttributedStringCreate(nil, CFText, Attrs);
+    AttrStr := PixieCTApplyFamilies(AttrStr, Text, Info.Families);
     CFRelease(Attrs);
     CGColorRelease(CGColor_);
     if AttrStr = nil then Exit;

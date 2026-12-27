@@ -181,7 +181,7 @@ uses
 
 {$IFDEF PIXIE_PDF_CORETEXT}
 uses
-  MacOSAll, Pixie.FontFace;
+  MacOSAll, Pixie.FontFace, Pixie.FontDescription;
 {$ENDIF}
 
 {$IFDEF MSWINDOWS}
@@ -3716,8 +3716,12 @@ type
     FMemFonts: TObjectList<TPdfCTMemFont>;
     // PostScript names of the faces of collection files (.ttc), by path
     FFaceNames: TDictionary<string, TPdfCTFaceNames>;
+    // The families of CSS lists, by list, family, weight, style and size
+    FFamilyLists: TObjectDictionary<string, TPixieCTFamilies>;
     function FindMem(const Family: string; Weight: Integer;
       Italic: Boolean): TPdfCTMemFont;
+    function FamilyList(const Families, Name: string; Weight: Integer;
+      Italic: Boolean; Size: Single): TPixieCTFamilies;
     function ViewFont(const Family: string; Weight: Integer;
       Italic: Boolean; Size: Single; out Mem: TPdfCTMemFont;
       out Bold: Boolean): CTFontRef;
@@ -3734,12 +3738,17 @@ type
       Size: Single; out M: TPixieFontMatch): Boolean;
     function MatchFallback(const Name: string; Weight: Integer;
       Italic: Boolean; Size: Single; Codepoint, Selector: UInt32;
-      out M: TPixieFontMatch): Boolean;
+      out M: TPixieFontMatch; const Families: string): Boolean;
     function ViewMetrics(const Name: string; Weight: Integer;
       Italic: Boolean; Size: Single; out VM: TPixieViewMetrics): Boolean;
     function Shape(const Name: string; Weight: Integer; Italic: Boolean;
-      Size: Single; const Text: string; out R: TPixieShapedText): Boolean;
+      Size: Single; const Text: string; out R: TPixieShapedText;
+      const Families: string): Boolean;
   end;
+
+var
+  // The matcher PdfCTCheckFamily asks
+  GPdfCTMatcher: TPdfCTMatcher = nil;
 
 destructor TPdfCTMemFont.Destroy;
 begin
@@ -3957,10 +3966,13 @@ begin
   inherited Create;
   FMemFonts := TObjectList<TPdfCTMemFont>.Create(True);
   FFaceNames := TDictionary<string, TPdfCTFaceNames>.Create;
+  FFamilyLists := TObjectDictionary<string, TPixieCTFamilies>.Create(
+    [doOwnsValues]);
 end;
 
 destructor TPdfCTMatcher.Destroy;
 begin
+  FFamilyLists.Free;
   FFaceNames.Free;
   FMemFonts.Free;
   inherited Destroy;
@@ -3998,6 +4010,8 @@ procedure TPdfCTMatcher.Remove(Key: PtrUInt);
 var
   I: Integer;
 begin
+  // The lists may hold fonts of it
+  FFamilyLists.Clear;
   for I := FMemFonts.Count - 1 downto 0 do
     if FMemFonts[I].Key = Key then
       FMemFonts.Delete(I);
@@ -4031,18 +4045,47 @@ end;
 
 // As CheckCGFont
 function TPdfCTMatcher.HasFamily(const Name: string): Boolean;
-var
-  CFName: CFStringRef;
-  Font: CTFontRef;
 begin
-  if FindMem(Name, 400, False) <> nil then
-    Exit(True);
-  CFName := PdfCFString(Name);
-  Font := CTFontCreateWithName(CFName, 12, nil);
-  CFRelease(CFName);
-  Result := Font <> nil;
-  if Result then
-    CFRelease(Font);
+  Result := (FindMem(Name, 400, False) <> nil) or
+    PixieCTSystemHasFamily(Name);
+end;
+
+function PdfCTCheckFamily(const Name: string): Boolean;
+begin
+  Result := (GPdfCTMatcher <> nil) and GPdfCTMatcher.HasFamily(Name);
+end;
+
+// The families of a CSS list as TPixieCGCanvas.CreateFont makes them (Name:
+// the family of the font, the first one); nil without a list
+function TPdfCTMatcher.FamilyList(const Families, Name: string;
+  Weight: Integer; Italic: Boolean; Size: Single): TPixieCTFamilies;
+var
+  Key: string;
+  Names: TPixieStringArray;
+  Fonts: array of Pointer;
+  Mem: TPdfCTMemFont;
+  Bold: Boolean;
+  I: Integer;
+begin
+  Result := nil;
+  if Families = '' then Exit;
+  if Size <= 0 then
+    Size := 12;
+  Key := LowerCase(Families) + #1 + LowerCase(Name) + #1 +
+    IntToStr(Weight) + #1 + IntToStr(Ord(Italic)) + #1 + FloatToStr(Size);
+  if FFamilyLists.TryGetValue(Key, Result) then Exit;
+  GPdfCTMatcher := Self;
+  Names := PixieResolveFontFamilies(Families, PdfCTCheckFamily);
+  Names[0] := Name;
+  SetLength(Fonts, Length(Names));
+  for I := 0 to High(Names) do
+    Fonts[I] := ViewFont(Names[I], Weight, Italic, Size, Mem, Bold);
+  if Fonts[0] <> nil then
+    Result := TPixieCTFamilies.Create(Names, Fonts);
+  for I := 0 to High(Fonts) do
+    if Fonts[I] <> nil then
+      CFRelease(Fonts[I]);
+  FFamilyLists.Add(Key, Result);
 end;
 
 // The Core Text font TPixieCGCanvas.CreateFont makes (the caller releases
@@ -4218,19 +4261,22 @@ begin
   end;
 end;
 
-// The font Core Text takes for the character in text of the family (the
-// cascade list of the font, as a CTLine of the canvas lays it out), with
-// the variation selector after it. The canvas strokes all glyphs of the
+// The font of the family of the CSS list that draws the character with
+// the variation selector after it (TPixieCTFamilies), else the font Core
+// Text takes for it in text of the family (the cascade list of the font,
+// as a CTLine of the canvas lays it out). The canvas strokes all glyphs of the
 // line when it emboldens the font, those of other fonts too.
 function TPdfCTMatcher.MatchFallback(const Name: string; Weight: Integer;
   Italic: Boolean; Size: Single; Codepoint, Selector: UInt32;
-  out M: TPixieFontMatch): Boolean;
+  out M: TPixieFontMatch; const Families: string): Boolean;
 var
   Font, Fb: CTFontRef;
   Mem: TPdfCTMemFont;
   Bold: Boolean;
   Text: UnicodeString;
   Str: CFStringRef;
+  List: TPixieCTFamilies;
+  Runs: TPixieFamilyRuns;
 begin
   Result := False;
   FillChar(M, SizeOf(M), 0);
@@ -4246,6 +4292,20 @@ begin
       Text := System.WideChar(Word(Codepoint));
     if Selector <> 0 then
       Text := Text + System.WideChar(Word(Selector));
+    // A family of the list draws it (as the canvas sets the fonts of the
+    // runs): the font of that family
+    List := FamilyList(Families, Name, Weight, Italic, Size);
+    if List <> nil then
+    begin
+      Runs := List.Runs(string(UTF8Encode(Text)));
+      if (Runs <> nil) and (Runs[0].Start = 0) and
+         (List.Font(Runs[0].Family) <> nil) then
+      begin
+        Result := RunFontToMatch(CTFontRef(List.Font(Runs[0].Family)), M);
+        M.SimulatedBold := Bold;
+        Exit;
+      end;
+    end;
     Str := CFStringCreateWithCharacters(nil, UniCharPtr(PUnicodeChar(Text)),
       Length(Text));
     if Str = nil then Exit;
@@ -4291,12 +4351,13 @@ begin
   Result := True;
 end;
 // The glyphs of a text as the Core Graphics canvas draws it: a CTLine of
-// the text in the font of TPixieCGCanvas.CreateFont, its glyph runs with
-// the fonts Core Text takes from the cascade list. The canvas strokes all
+// the text in the font of TPixieCGCanvas.CreateFont, with the fonts of the
+// runs of the families of the list, its glyph runs with the fonts Core
+// Text takes from the cascade list. The canvas strokes all
 // glyphs of the line when it emboldens the font.
 function TPdfCTMatcher.Shape(const Name: string; Weight: Integer;
   Italic: Boolean; Size: Single; const Text: string;
-  out R: TPixieShapedText): Boolean;
+  out R: TPixieShapedText; const Families: string): Boolean;
 var
   Font, RunFont: CTFontRef;
   Mem: TPdfCTMemFont;
@@ -4330,6 +4391,9 @@ begin
     CFDictionarySetValue(Attrs, kCTFontAttributeName, Font);
     AttrStr := CFAttributedStringCreate(nil, CFText, Attrs);
     CFRelease(Attrs);
+    // The fonts of the runs of the families of the list, as the canvas
+    AttrStr := PixieCTApplyFamilies(AttrStr, Text,
+      FamilyList(Families, Name, Weight, Italic, Size));
     if AttrStr = nil then Exit;
     Line := CTLineCreateWithAttributedString(AttrStr);
     CFRelease(AttrStr);
@@ -4603,7 +4667,7 @@ begin
   {$ENDIF}
   {$IFDEF PIXIE_PDF_CORETEXT}
   Result := TPdfCTMatcher(FImpl).MatchFallback(Family, Weight, Italic, Size,
-    Codepoint, Selector, M);
+    Codepoint, Selector, M, Families);
   {$ENDIF}
   F.Found := Result;
   F.M := M;
@@ -4667,7 +4731,8 @@ begin
     Families);
   {$ENDIF}
   {$IFDEF PIXIE_PDF_CORETEXT}
-  TPdfCTMatcher(FImpl).Shape(Family, Weight, Italic, Size, Text, R);
+  TPdfCTMatcher(FImpl).Shape(Family, Weight, Italic, Size, Text, R,
+    Families);
   {$ENDIF}
   FShapes.Add(Key, R);
   Result := R.Found;
@@ -4726,7 +4791,7 @@ begin
   {$ENDIF}
   {$IFDEF PIXIE_PDF_CORETEXT}
   // Core Text draws the layers of version 0 (not measured on a Mac)
-  Result := 0;
+  Result := PixieCTColorLevel;
   {$ENDIF}
 end;
 

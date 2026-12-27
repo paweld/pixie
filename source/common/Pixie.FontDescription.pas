@@ -192,6 +192,62 @@ type
 function PixieFontconfigAvailable: Boolean;
 {$ENDIF}
 
+{$IFDEF DARWIN}
+const
+  // The colour glyphs of layers (COLR) Core Text draws in colour: version 0
+  PixieCTColorLevel = 0;
+
+type
+  // The families of a CSS list as Core Text draws them (macOS), each a Core
+  // Text font (CTFontRef) of the size, weight and style of the text, nil
+  // where the system has not the family; after them the emoji font of the
+  // system (EmojiFamily), for the characters with U+FE0F no family of the
+  // list draws in colour. A font has colour glyphs when it has a table of
+  // colour glyphs Core Text draws (sbix, SVG, COLR up to
+  // PixieCTColorLevel). In a font with other colour glyphs (CBDT, later
+  // versions of COLR) a character whose glyph has no outline is not in the
+  // font. The font fallback of Core Text does not take the fonts of
+  // @font-face (they are not registered with it).
+  TPixieCTFamilies = class
+  private
+    FNames: TPixieStringArray;
+    FFonts: array of Pointer;
+    FColor: array of Integer;  // 0: not looked at, 1: colour, 2: none,
+                               // 3: colour glyphs Core Text does not draw
+    FVarState: array of Boolean;
+    FVars: array of TPixieUInt32Array;  // selector, first, last
+    FEmoji: Integer;
+    procedure Inspect(Index: Integer);
+  public
+    // Fonts: the CTFontRef of each of Names (nil: not there); the list
+    // keeps a reference of its own to each
+    constructor Create(const Names: TPixieStringArray;
+      const Fonts: array of Pointer);
+    destructor Destroy; override;
+    function Probe(Index: Integer; Codepoint: UInt32;
+      out Color: Boolean): Boolean;
+    function Variation(Index: Integer; Codepoint, Selector: UInt32): Boolean;
+    function Runs(const Text: string): TPixieFamilyRuns;
+    function Count: Integer;
+    // The CTFontRef of family Index, nil if the system has not the family
+    function Font(Index: Integer): Pointer;
+    property EmojiFamily: Integer read FEmoji;
+    property Names: TPixieStringArray read FNames;
+  end;
+
+// Whether the system has the font family Name, by the family, full or
+// PostScript name of the font Core Text gives for it (Core Text gives a
+// font for any name). A name starting with a dot is a font of the system
+// Core Text alone knows (.AppleSystemUIFont): there.
+function PixieCTSystemHasFamily(const Name: string): Boolean;
+
+// The attributed string (CFAttributedStringRef) of the UTF-8 text with the
+// font of each run of the list (TPixieCTFamilies.Runs) set on it: Str
+// itself if no run is there, else a copy (Str is released)
+function PixieCTApplyFamilies(Str: Pointer; const Text: string;
+  List: TPixieCTFamilies): Pointer;
+{$ENDIF}
+
 // A font whose glyphs are only colour bitmaps (CBDT, sbix), with no glyf
 // or CFF outlines, given empty outlines (glyf, loca) and a cmap subtable
 // of format 4: DirectWrite and GDI take such a font only with all three
@@ -214,6 +270,10 @@ implementation
 {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
 uses
   Classes, dynlibs;
+{$ENDIF}
+{$IFDEF DARWIN}
+uses
+  MacOSAll;
 {$ENDIF}
 
 function MapGenericFamily(const Name: string): string;
@@ -736,14 +796,14 @@ begin
     Map[I] := B - 1;
     if C >= $10000 then
     begin
-      W[I + 1] := WideChar($D800 + ((C - $10000) shr 10));
-      W[I + 2] := WideChar($DC00 + ((C - $10000) and $3FF));
+      W[I + 1] := System.WideChar($D800 + ((C - $10000) shr 10));
+      W[I + 2] := System.WideChar($DC00 + ((C - $10000) and $3FF));
       Map[I + 1] := B - 1;
       Inc(I, 2);
     end
     else
     begin
-      W[I + 1] := WideChar(C);
+      W[I + 1] := System.WideChar(C);
       Inc(I);
     end;
     Inc(B, L);
@@ -793,6 +853,84 @@ begin
   end;
   SetLength(Result, N);
 end;
+
+{$IFDEF UNIX}
+// Big-endian values of font tables
+function TableU16(const B: TBytes; Off: Int64): Cardinal;
+begin
+  if (Off < 0) or (Off + 2 > Length(B)) then Exit(0);
+  Result := (Cardinal(B[Off]) shl 8) or B[Off + 1];
+end;
+
+function TableU24(const B: TBytes; Off: Int64): Cardinal;
+begin
+  if (Off < 0) or (Off + 3 > Length(B)) then Exit(0);
+  Result := (Cardinal(B[Off]) shl 16) or (Cardinal(B[Off + 1]) shl 8) or
+    B[Off + 2];
+end;
+
+function TableU32(const B: TBytes; Off: Int64): Cardinal;
+begin
+  if (Off < 0) or (Off + 4 > Length(B)) then Exit(0);
+  Result := (Cardinal(B[Off]) shl 24) or (Cardinal(B[Off + 1]) shl 16) or
+    (Cardinal(B[Off + 2]) shl 8) or B[Off + 3];
+end;
+
+// The variation sequences of a cmap table (subtable of format 14): triples
+// of selector, first and last character
+function CmapVariations(const B: TBytes): TPixieUInt32Array;
+var
+  N, Sub, Sel, DefOff, NonOff, Cnt, First, Count: Cardinal;
+  I, J: Integer;
+
+  procedure Put(S, Lo, Hi: Cardinal);
+  begin
+    if Count + 3 > Cardinal(Length(Result)) then
+      SetLength(Result, Count * 2 + 48);
+    Result[Count] := S;
+    Result[Count + 1] := Lo;
+    Result[Count + 2] := Hi;
+    Inc(Count, 3);
+  end;
+
+begin
+  Result := nil;
+  Count := 0;
+  N := TableU16(B, 2);
+  Sub := 0;
+  for I := 0 to Integer(N) - 1 do
+    if (TableU16(B, 4 + 8 * I) = 0) and (TableU16(B, 6 + 8 * I) = 5) then
+      Sub := TableU32(B, 8 + 8 * I);
+  if (Sub = 0) or (TableU16(B, Sub) <> 14) then Exit;
+  N := TableU32(B, Sub + 6);
+  for I := 0 to Integer(N) - 1 do
+  begin
+    Sel := TableU24(B, Sub + 10 + 11 * I);
+    DefOff := TableU32(B, Sub + 13 + 11 * I);
+    NonOff := TableU32(B, Sub + 17 + 11 * I);
+    if DefOff <> 0 then
+    begin
+      Cnt := TableU32(B, Sub + DefOff);
+      for J := 0 to Integer(Cnt) - 1 do
+      begin
+        First := TableU24(B, Sub + DefOff + 4 + 4 * J);
+        Put(Sel, First, First + B[Sub + DefOff + 7 + 4 * J]);
+      end;
+    end;
+    if NonOff <> 0 then
+    begin
+      Cnt := TableU32(B, Sub + NonOff);
+      for J := 0 to Integer(Cnt) - 1 do
+      begin
+        First := TableU24(B, Sub + NonOff + 4 + 5 * J);
+        Put(Sel, First, First);
+      end;
+    end;
+  end;
+  SetLength(Result, Count);
+end;
+
+{$ENDIF}
 
 {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
 // fontconfig, loaded at run time
@@ -992,27 +1130,6 @@ begin
   end;
 end;
 
-// Big-endian values of font tables
-function TableU16(const B: TBytes; Off: Int64): Cardinal;
-begin
-  if (Off < 0) or (Off + 2 > Length(B)) then Exit(0);
-  Result := (Cardinal(B[Off]) shl 8) or B[Off + 1];
-end;
-
-function TableU24(const B: TBytes; Off: Int64): Cardinal;
-begin
-  if (Off < 0) or (Off + 3 > Length(B)) then Exit(0);
-  Result := (Cardinal(B[Off]) shl 16) or (Cardinal(B[Off + 1]) shl 8) or
-    B[Off + 2];
-end;
-
-function TableU32(const B: TBytes; Off: Int64): Cardinal;
-begin
-  if (Off < 0) or (Off + 4 > Length(B)) then Exit(0);
-  Result := (Cardinal(B[Off]) shl 24) or (Cardinal(B[Off + 1]) shl 16) or
-    (Cardinal(B[Off + 2]) shl 8) or B[Off + 3];
-end;
-
 // A table of the face Index of a font file; empty if it has none
 function ReadFontTable(const FileName: string; Index: Integer;
   const Tag: AnsiString): TBytes;
@@ -1084,57 +1201,8 @@ end;
 // of selector, first and last character
 function FontVariations(const FileName: string;
   Index: Integer): TPixieUInt32Array;
-var
-  B: TBytes;
-  N, Sub, Sel, DefOff, NonOff, Cnt, First, Count: Cardinal;
-  I, J: Integer;
-
-  procedure Put(S, Lo, Hi: Cardinal);
-  begin
-    if Count + 3 > Cardinal(Length(Result)) then
-      SetLength(Result, Count * 2 + 48);
-    Result[Count] := S;
-    Result[Count + 1] := Lo;
-    Result[Count + 2] := Hi;
-    Inc(Count, 3);
-  end;
-
 begin
-  Result := nil;
-  Count := 0;
-  B := ReadFontTable(FileName, Index, 'cmap');
-  N := TableU16(B, 2);
-  Sub := 0;
-  for I := 0 to Integer(N) - 1 do
-    if (TableU16(B, 4 + 8 * I) = 0) and (TableU16(B, 6 + 8 * I) = 5) then
-      Sub := TableU32(B, 8 + 8 * I);
-  if (Sub = 0) or (TableU16(B, Sub) <> 14) then Exit;
-  N := TableU32(B, Sub + 6);
-  for I := 0 to Integer(N) - 1 do
-  begin
-    Sel := TableU24(B, Sub + 10 + 11 * I);
-    DefOff := TableU32(B, Sub + 13 + 11 * I);
-    NonOff := TableU32(B, Sub + 17 + 11 * I);
-    if DefOff <> 0 then
-    begin
-      Cnt := TableU32(B, Sub + DefOff);
-      for J := 0 to Integer(Cnt) - 1 do
-      begin
-        First := TableU24(B, Sub + DefOff + 4 + 4 * J);
-        Put(Sel, First, First + B[Sub + DefOff + 7 + 4 * J]);
-      end;
-    end;
-    if NonOff <> 0 then
-    begin
-      Cnt := TableU32(B, Sub + NonOff);
-      for J := 0 to Integer(Cnt) - 1 do
-      begin
-        First := TableU24(B, Sub + NonOff + 4 + 5 * J);
-        Put(Sel, First, First);
-      end;
-    end;
-  end;
-  SetLength(Result, Count);
+  Result := CmapVariations(ReadFontTable(FileName, Index, 'cmap'));
 end;
 
 // The characters of a font whose glyphs are layers of colour glyphs
@@ -1698,6 +1766,307 @@ function TPixieFcFamilies.Runs(const Text: string): TPixieFamilyRuns;
 begin
   Result := PixieFamilyRuns(Text, FEmoji, Probe, Variation, FEmoji,
     Fallback);
+end;
+{$ENDIF}
+
+{$IFDEF DARWIN}
+function CTString(const S: string): CFStringRef;
+begin
+  Result := CFStringCreateWithCString(nil, PAnsiChar(UTF8String(S)),
+    kCFStringEncodingUTF8);
+end;
+
+function CTToString(S: CFStringRef): string;
+var
+  Buf: array[0..1023] of AnsiChar;
+begin
+  Result := '';
+  if S = nil then Exit;
+  if CFStringGetCString(S, @Buf[0], Length(Buf), kCFStringEncodingUTF8) then
+    Result := string(UTF8String(PAnsiChar(@Buf[0])));
+  CFRelease(S);
+end;
+
+// Whether the Core Text font is of the family Name
+function CTFontIsFamily(Font: CTFontRef; const Name: string): Boolean;
+begin
+  Result := (Font <> nil) and
+    (SameText(CTToString(CTFontCopyFamilyName(Font)), Name) or
+     SameText(CTToString(CTFontCopyFullName(Font)), Name) or
+     SameText(CTToString(CTFontCopyPostScriptName(Font)), Name));
+end;
+
+function PixieCTSystemHasFamily(const Name: string): Boolean;
+var
+  CFName: CFStringRef;
+  Font: CTFontRef;
+begin
+  if Name = '' then Exit(False);
+  if Name[1] = '.' then Exit(True);
+  CFName := CTString(Name);
+  if CFName = nil then Exit(False);
+  Font := CTFontCreateWithName(CFName, 12, nil);
+  CFRelease(CFName);
+  Result := CTFontIsFamily(Font, Name);
+  if Font <> nil then
+    CFRelease(Font);
+end;
+
+// A table of a Core Text font, empty if it has none
+function CTFontTable(Font: CTFontRef; const Tag: AnsiString): TBytes;
+var
+  Data: CFDataRef;
+  T: CTFontTableTag;
+begin
+  Result := nil;
+  T := (CTFontTableTag(Ord(Tag[1])) shl 24) or
+    (CTFontTableTag(Ord(Tag[2])) shl 16) or
+    (CTFontTableTag(Ord(Tag[3])) shl 8) or CTFontTableTag(Ord(Tag[4]));
+  Data := CTFontCopyTable(Font, T, kCTFontTableOptionNoOptions);
+  if Data = nil then Exit;
+  SetLength(Result, CFDataGetLength(Data));
+  if Length(Result) > 0 then
+    Move(CFDataGetBytePtr(Data)^, Result[0], Length(Result));
+  CFRelease(Data);
+end;
+
+// The UTF-16 units of a character
+function CTUnits(Codepoint: UInt32; out U: array of UniChar): Integer;
+begin
+  if Codepoint >= $10000 then
+  begin
+    U[0] := UniChar($D800 + ((Codepoint - $10000) shr 10));
+    U[1] := UniChar($DC00 + ((Codepoint - $10000) and $3FF));
+    Result := 2;
+  end
+  else
+  begin
+    U[0] := UniChar(Codepoint);
+    Result := 1;
+  end;
+end;
+
+constructor TPixieCTFamilies.Create(const Names: TPixieStringArray;
+  const Fonts: array of Pointer);
+var
+  I, N: Integer;
+  Emoji: CTFontRef;
+  U: array[0..1] of UniChar;
+  Str: CFStringRef;
+begin
+  inherited Create;
+  N := Length(Names);
+  FEmoji := N;
+  SetLength(FNames, N + 1);
+  SetLength(FFonts, N + 1);
+  for I := 0 to N - 1 do
+  begin
+    FNames[I] := Names[I];
+    if I <= High(Fonts) then
+      FFonts[I] := Fonts[I];
+    if FFonts[I] <> nil then
+      CFRetain(FFonts[I]);
+  end;
+  // The emoji font of the system: the font Core Text takes for an emoji
+  // with U+FE0F in text of the first family
+  Emoji := nil;
+  if (N > 0) and (FFonts[0] <> nil) then
+  begin
+    CTUnits($1F600, U);
+    Str := CFStringCreateWithCharacters(nil, @U[0], 2);
+    if Str <> nil then
+    begin
+      Emoji := CTFontCreateForString(CTFontRef(FFonts[0]), Str,
+        CFRangeMake(0, 2));
+      CFRelease(Str);
+    end;
+  end;
+  FFonts[N] := Emoji;
+  if Emoji <> nil then
+    FNames[N] := CTToString(CTFontCopyFamilyName(Emoji));
+  SetLength(FColor, N + 1);
+  SetLength(FVarState, N + 1);
+  SetLength(FVars, N + 1);
+end;
+
+destructor TPixieCTFamilies.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to High(FFonts) do
+    if FFonts[I] <> nil then
+      CFRelease(FFonts[I]);
+  inherited;
+end;
+
+function TPixieCTFamilies.Count: Integer;
+begin
+  Result := Length(FNames);
+end;
+
+function TPixieCTFamilies.Font(Index: Integer): Pointer;
+begin
+  if (Index < 0) or (Index > High(FFonts)) then
+    Exit(nil);
+  Result := FFonts[Index];
+end;
+
+// The colour glyphs of the font of family Index
+procedure TPixieCTFamilies.Inspect(Index: Integer);
+var
+  Tags: CFArrayRef;
+  I: Integer;
+  Tag: PtrUInt;
+  B: TBytes;
+begin
+  FColor[Index] := 2;
+  Tags := CTFontCopyAvailableTables(CTFontRef(FFonts[Index]),
+    kCTFontTableOptionNoOptions);
+  if Tags = nil then Exit;
+  try
+    // The tags are the values of the array, not objects
+    for I := 0 to CFArrayGetCount(Tags) - 1 do
+    begin
+      Tag := PtrUInt(CFArrayGetValueAtIndex(Tags, I));
+      if (Tag = $73626978) or (Tag = $53564720) then // 'sbix', 'SVG '
+      begin
+        FColor[Index] := 1;
+        Exit;
+      end;
+      if Tag = $434F4C52 then // 'COLR'
+      begin
+        B := CTFontTable(CTFontRef(FFonts[Index]), 'COLR');
+        if Length(B) >= 2 then
+        begin
+          if TableU16(B, 0) <= PixieCTColorLevel then
+          begin
+            FColor[Index] := 1;
+            Exit;
+          end;
+          FColor[Index] := 3;
+        end;
+      end;
+      if (Tag = $43424454) and (FColor[Index] = 2) then // 'CBDT'
+        FColor[Index] := 3;
+    end;
+  finally
+    CFRelease(Tags);
+  end;
+end;
+
+function TPixieCTFamilies.Probe(Index: Integer; Codepoint: UInt32;
+  out Color: Boolean): Boolean;
+var
+  U: array[0..1] of UniChar;
+  G: array[0..1] of CGGlyph;
+  N: Integer;
+  Path: CGPathRef;
+begin
+  Result := False;
+  Color := False;
+  if (Index < 0) or (Index > High(FFonts)) or (FFonts[Index] = nil) then
+    Exit;
+  if FColor[Index] = 0 then
+    Inspect(Index);
+  Color := FColor[Index] = 1;
+  N := CTUnits(Codepoint, U);
+  G[0] := 0;
+  G[1] := 0;
+  if (CTFontGetGlyphsForCharacters(CTFontRef(FFonts[Index]), @U[0],
+    @G[0], N) = 0) or (G[0] = 0) then
+    Exit;
+  Result := True;
+  // Colour glyphs Core Text does not draw: a glyph with no outline is
+  // empty (a space has none anyway)
+  if (FColor[Index] = 3) and (Codepoint <> $20) and (Codepoint <> $A0) and
+     not ((Codepoint >= $2000) and (Codepoint <= $200A)) and
+     (Codepoint <> $3000) then
+  begin
+    Path := CTFontCreatePathForGlyph(CTFontRef(FFonts[Index]), G[0], nil);
+    if Path = nil then
+      Exit(False);
+    CGPathRelease(Path);
+  end;
+end;
+
+function TPixieCTFamilies.Variation(Index: Integer;
+  Codepoint, Selector: UInt32): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if (Index < 0) or (Index > High(FFonts)) or (FFonts[Index] = nil) then
+    Exit;
+  if not FVarState[Index] then
+  begin
+    FVarState[Index] := True;
+    FVars[Index] := CmapVariations(CTFontTable(CTFontRef(FFonts[Index]),
+      'cmap'));
+  end;
+  I := 0;
+  while I + 2 <= High(FVars[Index]) do
+  begin
+    if (FVars[Index][I] = Selector) and (Codepoint >= FVars[Index][I + 1]) and
+       (Codepoint <= FVars[Index][I + 2]) then
+      Exit(True);
+    Inc(I, 3);
+  end;
+end;
+
+function TPixieCTFamilies.Runs(const Text: string): TPixieFamilyRuns;
+begin
+  Result := PixieFamilyRuns(Text, FEmoji, Probe, Variation, FEmoji, nil);
+end;
+
+function PixieCTApplyFamilies(Str: Pointer; const Text: string;
+  List: TPixieCTFamilies): Pointer;
+var
+  R: TPixieFamilyRuns;
+  Map: array of Integer;  // byte offset (from 0) -> UTF-16 index
+  Mut: CFMutableAttributedStringRef;
+  I, B, U, L, S, E: Integer;
+  F: Pointer;
+begin
+  Result := Str;
+  if (Str = nil) or (List = nil) or (Text = '') then Exit;
+  R := List.Runs(Text);
+  if R = nil then Exit;
+  SetLength(Map, Length(Text) + 1);
+  B := 0;
+  U := 0;
+  while B < Length(Text) do
+  begin
+    I := Ord(Text[B + 1]);
+    if I < $80 then L := 1
+    else if I < $E0 then L := 2
+    else if I < $F0 then L := 3
+    else L := 4;
+    if B + L > Length(Text) then
+      L := Length(Text) - B;
+    for I := 0 to L - 1 do
+      Map[B + I] := U;
+    Inc(B, L);
+    if L = 4 then Inc(U, 2) else Inc(U);
+  end;
+  Map[Length(Text)] := U;
+  if U <> CFAttributedStringGetLength(CFAttributedStringRef(Str)) then Exit;
+  Mut := CFAttributedStringCreateMutableCopy(nil, 0,
+    CFAttributedStringRef(Str));
+  if Mut = nil then Exit;
+  CFAttributedStringBeginEditing(Mut);
+  for I := 0 to High(R) do
+  begin
+    F := List.Font(R[I].Family);
+    if F = nil then Continue;
+    S := Map[R[I].Start];
+    E := Map[R[I].Start + R[I].Len];
+    if E > S then
+      CFAttributedStringSetAttribute(Mut, CFRangeMake(S, E - S),
+        kCTFontAttributeName, F);
+  end;
+  CFAttributedStringEndEditing(Mut);
+  CFRelease(Str);
+  Result := Mut;
 end;
 {$ENDIF}
 
