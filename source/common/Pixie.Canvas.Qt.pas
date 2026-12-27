@@ -242,7 +242,13 @@ const
 
 function CheckQtFont(const Name: string): Boolean;
 begin
-  // Qt handles font fallback internally — accept all requested families
+  // A family the system has, as a browser counts it (Qt adds the fonts of
+  // @font-face to the configuration of fontconfig); a QFont of any name
+  // gets a face, so without fontconfig all families are taken
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  if PixieFontconfigAvailable then
+    Exit(PixieFcHasFamily(nil, Name));
+  {$ENDIF}
   Result := True;
 end;
 

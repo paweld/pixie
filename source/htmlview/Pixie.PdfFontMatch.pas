@@ -2324,6 +2324,7 @@ type
     destructor Destroy; override;
     procedure Add(Key: PtrUInt; Data: Pointer; Size: Integer);
     procedure Remove(Key: PtrUInt);
+    function HasFamily(const Name: string): Boolean;
     function Match(const Name: string; Weight: Integer; Italic: Boolean;
       out M: TPixieFontMatch): Boolean;
     function MatchFallback(const Name: string; Weight: Integer;
@@ -2690,6 +2691,13 @@ end;
 function PdfFcCheckFamily(const Name: string): Boolean;
 begin
   Result := True;
+end;
+
+// A family the system or a memory font has, as CheckCairoFont and
+// CheckQtFont count it
+function TPdfFcMatcher.HasFamily(const Name: string): Boolean;
+begin
+  Result := not Update or PixieFcHasFamily(FConfig, Name);
 end;
 
 // The families of a CSS list as the Cairo canvas has them (Name: the
@@ -4815,10 +4823,8 @@ begin
   Result := TPdfDWriteMatcher(FImpl).HasFamily(Family);
   {$ENDIF}
   {$IFDEF PIXIE_PDF_FONTCONFIG}
-  // As CheckCairoFont: pango_font_map_load_font gives a font for any name
-  // (fontconfig substitutes it), so the first family of a list is taken;
-  // Qt: as CheckQtFont, the QFont of any name gets a face
-  Result := True;
+  // As CheckCairoFont and CheckQtFont
+  Result := TPdfFcMatcher(FImpl).HasFamily(Family);
   {$ENDIF}
   {$IFDEF PIXIE_PDF_CORETEXT}
   // As CheckCGFont

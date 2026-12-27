@@ -234,6 +234,12 @@ type
 
 // False where fontconfig cannot be loaded
 function PixieFontconfigAvailable: Boolean;
+// True if the system has a font of family Name, as a browser counts it:
+// fontconfig gives for it a font of that family or of a family it puts in
+// its place with a strong binding (a metric compatible alias); a font of
+// some other family it falls back to does not count. A generic family is
+// always there. Config: the fontconfig configuration (nil: the current one)
+function PixieFcHasFamily(Config: Pointer; const Name: string): Boolean;
 {$ENDIF}
 
 {$IFDEF DARWIN}
@@ -1472,6 +1478,70 @@ begin
     if SameText(Name, Generic[I]) then
       Exit(True);
   Result := False;
+end;
+
+function PixieFcHasFamily(Config: Pointer; const Name: string): Boolean;
+const
+  FcMatchPattern = 0;
+  FcResultMatch = 0;
+  FcTypeString = 3;
+  FcValueBindingWeak = 0;
+var
+  P, R: Pointer;
+  Res, Binding: LongInt;
+  V: TPixieFcValue;
+  S: PAnsiChar;
+  Strong: TPixieStringArray;
+  I, J: Integer;
+begin
+  Result := True;
+  if (Name = '') or IsGenericFamily(Name) or not PixieFontconfigAvailable then
+    Exit;
+  P := FcPatternCreate();
+  if P = nil then Exit;
+  try
+    FcPatternAddString(P, 'family', PAnsiChar(UTF8Encode(Name)));
+    FcConfigSubstitute(Config, P, FcMatchPattern);
+    FcDefaultSubstitute(P);
+    // The family and the families fontconfig puts in its place with a
+    // strong binding
+    Strong := nil;
+    if Assigned(FcPatternGetWithBinding) then
+    begin
+      I := 0;
+      while FcPatternGetWithBinding(P, 'family', I, V, Binding) =
+        FcResultMatch do
+      begin
+        if (V.Kind = FcTypeString) and (Binding <> FcValueBindingWeak) and
+           (V.U.S <> nil) then
+        begin
+          SetLength(Strong, Length(Strong) + 1);
+          Strong[High(Strong)] := LowerCase(string(UTF8String(V.U.S)));
+        end;
+        Inc(I);
+      end;
+    end
+    else
+    begin
+      SetLength(Strong, 1);
+      Strong[0] := LowerCase(Name);
+    end;
+    R := FcFontMatch(Config, P, Res);
+  finally
+    FcPatternDestroy(P);
+  end;
+  Result := False;
+  if R = nil then Exit;
+  I := 0;
+  while not Result and
+    (FcPatternGetString(R, 'family', I, S) = FcResultMatch) do
+  begin
+    for J := 0 to High(Strong) do
+      if Strong[J] = LowerCase(string(UTF8String(S))) then
+        Result := True;
+    Inc(I);
+  end;
+  FcPatternDestroy(R);
 end;
 
 procedure TPixieFcFamilies.Lookup(Index: Integer);

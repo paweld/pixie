@@ -380,6 +380,12 @@ var
   PFontDesc: PPangoFontDescription;
   PFont: PPangoFont;
 begin
+  // A family the system has, as a browser counts it: Pango gives a font
+  // for any name (fontconfig substitutes it)
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  if PixieFontconfigAvailable then
+    Exit(PixieFcHasFamily(nil, Name));
+  {$ENDIF}
   Result := False;
   if GCheckFontContext = nil then
     Exit(True); // no context — accept and let Pango resolve
