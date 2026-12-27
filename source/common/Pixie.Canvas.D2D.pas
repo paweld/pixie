@@ -15,12 +15,43 @@ uses
   Pixie.D2DHeaders;
 
 type
+  // The families a font draws runs of emoji and text presentation in
+  // (PixiePresentationFamily): its family, the other families of its CSS
+  // list, Segoe UI Emoji and Segoe UI Symbol. DirectWrite takes the font of
+  // the text for every character it has and falls back for the others
+  // only: a keycap or a character with U+FE0F would be drawn in the font
+  // of the text, a character of text presentation in the emoji font, and
+  // the emoji of a later family of the list (@font-face) not at all.
+  TPixieD2DFamilies = class
+  private
+    FNames: array of UnicodeString;
+    FCollections: array of IDWriteFontCollection;
+    FStretches: array of TDwriteFontStretch;
+    FFonts: array of IDWriteFont;
+    FState: array of Integer;  // 0: not looked up, 1: found, -1: missing
+    FColor: array of Boolean;
+    FWeight: TDwriteFontWeight;
+    FStyle: TDwriteFontStyle;
+    FChoices: TDictionary<UInt64, Integer>;
+    function Probe(Index: Integer; Codepoint: UInt32;
+      out Color: Boolean): Boolean;
+  public
+    constructor Create(Weight: TDwriteFontWeight; Style: TDwriteFontStyle);
+    destructor Destroy; override;
+    procedure Add(const Name: UnicodeString;
+      const Collection: IDWriteFontCollection; Stretch: TDwriteFontStretch);
+    // Sets the family of the runs of the text of the layout
+    procedure Apply(const Text: UnicodeString;
+      const Layout: IDWriteTextLayout);
+  end;
+
   PPixieD2DFont = ^TPixieD2DFont;
   TPixieD2DFont = record
     TextFormat: IDWriteTextFormat;
     Metrics: TPixieFontMetrics;
     DecorationLine: Integer;
     SmallCaps: Boolean;
+    Families: TPixieD2DFamilies;
   end;
 
   PPixieD2DImage = ^TPixieD2DImage;
@@ -109,6 +140,9 @@ type
     FFontCollection: IDWriteFontCollection;
     FFontCollectionKey: Cardinal;
     FFontAliases: array of TPixieD2DFontAlias;
+    // Options of DrawTextLayout: colour glyphs (emoji) where Direct2D draws
+    // them (Windows 8.1 and later, which have IDWriteFactory2)
+    FTextOptions: TD2d1DrawTextOptions;
 
     procedure RecreateTarget;
     procedure FlushOffscreenDrawing;
@@ -125,6 +159,9 @@ type
     procedure FinalizePath;
     function FindFontCollection(var Family: UnicodeString;
       out Stretch: TDwriteFontStretch): IDWriteFontCollection;
+    function CreatePresentationFamilies(const CssFamily: string;
+      const Family: UnicodeString; Weight: TDwriteFontWeight;
+      Style: TDwriteFontStyle): TPixieD2DFamilies;
     procedure UpdateFontCollection;
     function FindFontMetrics(const Family: UnicodeString;
       Weight: TDwriteFontWeight; Style: TDwriteFontStyle;
@@ -301,6 +338,9 @@ function CoCreateInstance(const clsid: TGUID; unkOuter: Pointer;
 const
   CLSCTX_INPROC_SERVER = $1;
   D2D1_LAYER_OPTIONS_INITIALIZE_FOR_CLEARTYPE = 1;
+  // IDWriteFactory2 (Windows 8.1): only asked for, to know that Direct2D
+  // draws colour glyphs
+  IID_IDWriteFactory2_Color: TGUID = '{0439fc60-ca44-4994-8dee-3a9af7b732ec}';
 
   GUID_WICPixelFormat32bppPBGRA: TGUID = (
     D1: $6FDDC324; D2: $4E03; D3: $4BFE;
@@ -569,6 +609,12 @@ begin
   if Succeeded(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED,
     IID_IDWriteFactory, Unk)) then
     Unk.QueryInterface(IID_IDWriteFactory, FDWriteFactory);
+
+  // Colour fonts (Windows 8.1 and later; the flag is not known before)
+  FTextOptions := D2D1_DRAW_TEXT_OPTIONS_NONE;
+  if (FDWriteFactory <> nil) and Succeeded(FDWriteFactory.QueryInterface(
+    IID_IDWriteFactory2_Color, Unk)) then
+    FTextOptions := D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
 
   // Create WIC factory
   CoCreateInstance(CLSID_WICImagingFactory, nil, CLSCTX_INPROC_SERVER,
@@ -1228,6 +1274,149 @@ end;
 // Font management
 // ---------------------------------------------------------------------------
 
+{ TPixieD2DFamilies }
+
+constructor TPixieD2DFamilies.Create(Weight: TDwriteFontWeight;
+  Style: TDwriteFontStyle);
+begin
+  inherited Create;
+  FWeight := Weight;
+  FStyle := Style;
+  FChoices := TDictionary<UInt64, Integer>.Create;
+end;
+
+destructor TPixieD2DFamilies.Destroy;
+begin
+  FChoices.Free;
+  inherited Destroy;
+end;
+
+procedure TPixieD2DFamilies.Add(const Name: UnicodeString;
+  const Collection: IDWriteFontCollection; Stretch: TDwriteFontStretch);
+var
+  N: Integer;
+begin
+  N := Length(FNames);
+  SetLength(FNames, N + 1);
+  SetLength(FCollections, N + 1);
+  SetLength(FStretches, N + 1);
+  SetLength(FFonts, N + 1);
+  SetLength(FState, N + 1);
+  SetLength(FColor, N + 1);
+  FNames[N] := Name;
+  FCollections[N] := Collection;
+  FStretches[N] := Stretch;
+  FState[N] := 0;
+  FColor[N] := False;
+end;
+
+// OpenType table tag as DirectWrite takes it (DWRITE_MAKE_OPENTYPE_TAG)
+function D2DTableTag(const S: AnsiString): UINT32;
+begin
+  Result := UINT32(Ord(S[1])) or (UINT32(Ord(S[2])) shl 8) or
+    (UINT32(Ord(S[3])) shl 16) or (UINT32(Ord(S[4])) shl 24);
+end;
+
+function TPixieD2DFamilies.Probe(Index: Integer; Codepoint: UInt32;
+  out Color: Boolean): Boolean;
+const
+  ColorTables: array[0..3] of AnsiString = ('COLR', 'sbix', 'CBDT', 'SVG ');
+var
+  Family: IDWriteFontFamily;
+  FamilyIndex, Size: UINT32;
+  Found, Exists: BOOL;
+  Face: IDWriteFontFace;
+  Data, Context: Pointer;
+  T: Integer;
+begin
+  Result := False;
+  Color := False;
+  if (Index < 0) or (Index >= Length(FNames)) then Exit;
+  if FState[Index] = 0 then
+  begin
+    FState[Index] := -1;
+    if (FCollections[Index] <> nil) and
+       Succeeded(FCollections[Index].FindFamilyName(PWideChar(FNames[Index]),
+         FamilyIndex, Found)) and Found and
+       Succeeded(FCollections[Index].GetFontFamily(FamilyIndex, Family)) and
+       Succeeded(Family.GetFirstMatchingFont(FWeight, FStretches[Index],
+         FStyle, FFonts[Index])) and (FFonts[Index] <> nil) then
+    begin
+      FState[Index] := 1;
+      if Succeeded(FFonts[Index].CreateFontFace(Face)) then
+        for T := 0 to High(ColorTables) do
+          if Succeeded(Face.TryGetFontTable(D2DTableTag(ColorTables[T]),
+            Data, Size, Context, Exists)) and Exists then
+          begin
+            Face.ReleaseFontTable(Context);
+            FColor[Index] := True;
+            Break;
+          end;
+    end;
+  end;
+  if FState[Index] < 0 then Exit;
+  Color := FColor[Index];
+  Result := Succeeded(FFonts[Index].HasCharacter(Codepoint, Exists)) and
+    Exists;
+end;
+
+procedure TPixieD2DFamilies.Apply(const Text: UnicodeString;
+  const Layout: IDWriteTextLayout);
+var
+  Runs: TPixiePresentationRuns;
+  I, F: Integer;
+  Key: UInt64;
+  Range: TDwriteTextRange;
+begin
+  if (Layout = nil) or (Length(FNames) < 2) then Exit;
+  Runs := PixiePresentationRuns(Text);
+  for I := 0 to High(Runs) do
+  begin
+    Key := UInt64(Runs[I].Base) or (UInt64(Ord(Runs[I].Emoji)) shl 32);
+    if not FChoices.TryGetValue(Key, F) then
+    begin
+      F := PixiePresentationFamily(Runs[I].Emoji, Runs[I].Base,
+        Length(FNames), Probe);
+      FChoices.Add(Key, F);
+    end;
+    if F <= 0 then Continue;
+    Range.startPosition := Runs[I].Start;
+    Range.length := Runs[I].Len;
+    Layout.SetFontCollection(FCollections[F], Range);
+    Layout.SetFontFamilyName(PWideChar(FNames[F]), Range);
+    Layout.SetFontStretch(FStretches[F], Range);
+  end;
+end;
+
+function TPixieD2DCanvas.CreatePresentationFamilies(const CssFamily: string;
+  const Family: UnicodeString; Weight: TDwriteFontWeight;
+  Style: TDwriteFontStyle): TPixieD2DFamilies;
+var
+  Names: TPixieStringArray;
+  I: Integer;
+
+  procedure AddName(const Name: UnicodeString);
+  var
+    F: UnicodeString;
+    Stretch: TDwriteFontStretch;
+    Collection: IDWriteFontCollection;
+  begin
+    F := Name;
+    Collection := FindFontCollection(F, Stretch);
+    Result.Add(F, Collection, Stretch);
+  end;
+
+begin
+  Result := TPixieD2DFamilies.Create(Weight, Style);
+  AddName(Family);
+  Names := PixieResolveFontFamilies(CssFamily, CheckFontCb);
+  for I := 0 to High(Names) do
+    if not SameText(Names[I], string(Family)) then
+      AddName(UnicodeString(Names[I]));
+  AddName('Segoe UI Emoji');
+  AddName('Segoe UI Symbol');
+end;
+
 function TPixieD2DCanvas.CreateFont(
   const Descr: TPixieFontDescription;
   out Metrics: TPixieFontMetrics): TPixieFontHandle;
@@ -1241,6 +1430,7 @@ var
   Scale: Single;
   Collection: IDWriteFontCollection;
   Stretch: TDwriteFontStretch;
+  Resolved: UnicodeString;
 begin
   Result := 0;
   if FDWriteFactory = nil then Exit;
@@ -1263,6 +1453,7 @@ begin
   GCheckFontWeight := DWWeight;
   GCheckFontStyle := DWStyle;
   WFamily := UnicodeString(PixieResolveFontFamily(Descr.Family, CheckFontCb));
+  Resolved := WFamily;
   FindFontMetrics(WFamily, DWWeight, DWStyle, FM);
 
   // System fonts are taken from the default (nil) collection
@@ -1282,6 +1473,8 @@ begin
 
   // Set no-wrap mode
   Info.TextFormat.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
+  Info.Families := CreatePresentationFamilies(Descr.Family, Resolved,
+    DWWeight, DWStyle);
 
   // Calculate metrics from design metrics
   if FM.designUnitsPerEm > 0 then
@@ -1316,6 +1509,7 @@ begin
   if Handle = 0 then Exit;
   Info := PPixieD2DFont(Handle);
   Info.TextFormat := nil;  // release COM interface
+  Info.Families.Free;
   Dispose(Info);
 end;
 
@@ -1502,7 +1696,15 @@ function TPixieD2DCanvas.InstallFontFromMemory(Data: Pointer; Size: Integer;
 var
   NumFonts: DWORD;
   H: THandle;
+  Patched: TBytes;
 begin
+  // A font of colour bitmaps only (Noto Color Emoji) is taken by GDI and
+  // DirectWrite with empty outlines
+  if PixieAddEmptyOutlines(Data, Size, Patched) then
+  begin
+    Data := @Patched[0];
+    Size := Length(Patched);
+  end;
   NumFonts := 0;
   H := AddFontMemResourceEx(Data, Size, nil, @NumFonts);
   Result := H <> 0;
@@ -1682,6 +1884,8 @@ begin
     end;
   end;
 
+  if Info.Families <> nil then
+    Info.Families.Apply(WText, Layout);
   if Succeeded(Layout.GetMetrics(TM)) then
     Result := TM.widthIncludingTrailingWhitespace
   else
@@ -1719,12 +1923,14 @@ begin
       Exit;
   end;
 
+  if Info.Families <> nil then
+    Info.Families.Apply(WText, Layout);
+
   // Text decoration is drawn at the element level (TPixieHtmlTag.DrawBackground)
   // to produce continuous lines spanning inline boxes including spaces.
 
   FBrush.SetColor(ToColorF(Color));
-  FTarget.DrawTextLayout(MakePoint(X, Y), Layout, FBrush,
-    D2D1_DRAW_TEXT_OPTIONS_NONE);
+  FTarget.DrawTextLayout(MakePoint(X, Y), Layout, FBrush, FTextOptions);
 end;
 
 procedure TPixieD2DCanvas.DrawTextAtBaseline(const Text: string;
@@ -1747,10 +1953,12 @@ begin
   // Pin layout baseline to Ascent from the top so different fonts on the
   // same SVG text line align (DWrite default would shift by lineGap).
   Layout.SetLineSpacing(1, Metrics.Height, Metrics.Ascent);
+  if Info.Families <> nil then
+    Info.Families.Apply(WText, Layout);
 
   FBrush.SetColor(ToColorF(Color));
   FTarget.DrawTextLayout(MakePoint(X, BaselineY - Metrics.Ascent),
-    Layout, FBrush, D2D1_DRAW_TEXT_OPTIONS_NONE);
+    Layout, FBrush, FTextOptions);
 end;
 
 procedure TPixieD2DCanvas.StrokeTextAtBaseline(const Text: string;

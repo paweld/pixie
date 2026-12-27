@@ -145,6 +145,8 @@ type
       out GlyfOff, GlyfLen: UInt32): Boolean;
     procedure CollectCompositeGlyphs(GlyphId: UInt16;
       GlyphSet: TPixieGlyphIdSet; Depth: Integer);
+    procedure AppendGlyphPath(GlyphId: UInt16; const M: array of Double;
+      Depth: Integer; var Path: AnsiString);
     procedure WriteU16BE(Stream: TMemoryStream; V: UInt16);
     procedure WriteU32BE(Stream: TMemoryStream; V: UInt32);
     function CalcTableChecksum(const Data: TBytes;
@@ -202,6 +204,10 @@ type
 
     function CharToGlyph(Codepoint: UInt32): UInt16;
     function HasGlyphOutline(GlyphId: UInt16): Boolean;
+    // The outline of a glyph of the glyf table as a PDF path (m, l, c and
+    // h operators, font units, components resolved), '' for a glyph
+    // without contours; False: no glyf table (e.g. CFF outlines)
+    function GetGlyphPdfPath(GlyphId: UInt16; out Path: AnsiString): Boolean;
     function GetGlyphWidth(GlyphId: UInt16): UInt16;
     // Change of the advance between two glyphs, in font units: the pair
     // adjustment of the 'kern' feature (GPOS), else of the 'kern' table,
@@ -3268,6 +3274,314 @@ var
   GlyfOff, GlyfLen: UInt32;
 begin
   Result := GetGlyphDataRange(GlyphId, GlyfOff, GlyfLen);
+end;
+
+// A number of a PDF path: two decimals at most, '.' as the separator
+function GlyphPathNum(V: Double): AnsiString;
+var
+  N: Int64;
+  Frac: Integer;
+begin
+  N := Round(V * 100);
+  if N < 0 then
+    Result := '-'
+  else
+    Result := '';
+  N := Abs(N);
+  Result := Result + AnsiString(IntToStr(N div 100));
+  Frac := N mod 100;
+  if Frac <> 0 then
+    if Frac mod 10 = 0 then
+      Result := Result + '.' + AnsiString(IntToStr(Frac div 10))
+    else
+      Result := Result + '.' + AnsiString(Format('%.2d', [Frac]));
+  if Result = '-0' then
+    Result := '0';
+end;
+
+function TPixieTrueTypeFont.GetGlyphPdfPath(GlyphId: UInt16;
+  out Path: AnsiString): Boolean;
+begin
+  Path := '';
+  Result := (FLocaOffset <> 0) and (FGlyfOffset <> 0);
+  if Result then
+    AppendGlyphPath(GlyphId, [1, 0, 0, 1, 0, 0], 0, Path);
+end;
+
+// The contours of a glyph, transformed by M (a, b, c, d, e, f: x' = a*x +
+// c*y + e, y' = b*x + d*y + f), appended to Path. Quadratic curves become
+// cubic ones (PDF has no others).
+procedure TPixieTrueTypeFont.AppendGlyphPath(GlyphId: UInt16;
+  const M: array of Double; Depth: Integer; var Path: AnsiString);
+const
+  ON_CURVE = $01;
+  X_SHORT = $02;
+  Y_SHORT = $04;
+  REPEAT_FLAG = $08;
+  X_SAME = $10;
+  Y_SAME = $20;
+  ARG_1_AND_2_ARE_WORDS = $0001;
+  WE_HAVE_A_SCALE = $0008;
+  MORE_COMPONENTS = $0020;
+  WE_HAVE_AN_X_AND_Y_SCALE = $0040;
+  WE_HAVE_A_TWO_BY_TWO = $0080;
+var
+  Off, Len, P, Last: UInt32;
+  Contours, NPts, I, K, R, First, Start, Count: Integer;
+  EndPts: array of Integer;
+  Flags: array of Byte;
+  Xs, Ys: array of Double;
+  V: Integer;
+  CurX, CurY, CtlX, CtlY, SX, SY, QX, QY, TX, TY: Double;
+  HasCtl, OnPt: Boolean;
+  CompFlags, CompGlyph: UInt16;
+  A, B, C, D, E, F: Double;
+  Sub: array[0..5] of Double;
+
+  procedure Pt(X, Y: Double; out PX, PY: Double);
+  begin
+    PX := M[0] * X + M[2] * Y + M[4];
+    PY := M[1] * X + M[3] * Y + M[5];
+  end;
+
+  procedure QuadTo(CX, CY, X, Y: Double);
+  begin
+    // The control points of the cubic curve at 2/3 towards the control
+    // point of the quadratic one
+    Path := Path + GlyphPathNum(CurX + (CX - CurX) * 2 / 3) + ' ' +
+      GlyphPathNum(CurY + (CY - CurY) * 2 / 3) + ' ' +
+      GlyphPathNum(X + (CX - X) * 2 / 3) + ' ' +
+      GlyphPathNum(Y + (CY - Y) * 2 / 3) + ' ' +
+      GlyphPathNum(X) + ' ' + GlyphPathNum(Y) + ' c'#10;
+    CurX := X;
+    CurY := Y;
+  end;
+
+begin
+  if Depth > 8 then Exit;
+  if not GetGlyphDataRange(GlyphId, Off, Len) or (Len < 10) then Exit;
+  Last := Off + Len;
+  Contours := ReadI16(Off);
+  if Contours > 0 then
+  begin
+    P := Off + 10;
+    SetLength(EndPts, Contours);
+    for I := 0 to Contours - 1 do
+      EndPts[I] := ReadU16(P + UInt32(I) * 2);
+    P := P + UInt32(Contours) * 2;
+    NPts := EndPts[Contours - 1] + 1;
+    // Every point takes a byte of flags at least
+    if (NPts <= 0) or (UInt32(NPts) > Len) then Exit;
+    P := P + 2 + ReadU16(P);
+    SetLength(Flags, NPts);
+    I := 0;
+    while (I < NPts) and (P < Last) do
+    begin
+      Flags[I] := ReadU8(P);
+      Inc(P);
+      Inc(I);
+      if Flags[I - 1] and REPEAT_FLAG <> 0 then
+      begin
+        R := ReadU8(P);
+        Inc(P);
+        while (R > 0) and (I < NPts) do
+        begin
+          Flags[I] := Flags[I - 1];
+          Inc(I);
+          Dec(R);
+        end;
+      end;
+    end;
+    if I < NPts then Exit;
+    SetLength(Xs, NPts);
+    SetLength(Ys, NPts);
+    V := 0;
+    for I := 0 to NPts - 1 do
+    begin
+      if Flags[I] and X_SHORT <> 0 then
+      begin
+        if Flags[I] and X_SAME <> 0 then
+          V := V + ReadU8(P)
+        else
+          V := V - ReadU8(P);
+        Inc(P);
+      end
+      else if Flags[I] and X_SAME = 0 then
+      begin
+        V := V + ReadI16(P);
+        Inc(P, 2);
+      end;
+      Xs[I] := V;
+    end;
+    V := 0;
+    for I := 0 to NPts - 1 do
+    begin
+      if Flags[I] and Y_SHORT <> 0 then
+      begin
+        if Flags[I] and Y_SAME <> 0 then
+          V := V + ReadU8(P)
+        else
+          V := V - ReadU8(P);
+        Inc(P);
+      end
+      else if Flags[I] and Y_SAME = 0 then
+      begin
+        V := V + ReadI16(P);
+        Inc(P, 2);
+      end;
+      Ys[I] := V;
+    end;
+    if P > Last then Exit;
+    for I := 0 to NPts - 1 do
+      Pt(Xs[I], Ys[I], Xs[I], Ys[I]);
+
+    Start := 0;
+    for K := 0 to Contours - 1 do
+    begin
+      Count := EndPts[K] - Start + 1;
+      if (Count < 1) or (EndPts[K] >= NPts) then Break;
+      // The first point on the curve starts the contour; without one, the
+      // middle of the last and the first point
+      First := -1;
+      for I := 0 to Count - 1 do
+        if Flags[Start + I] and ON_CURVE <> 0 then
+        begin
+          First := I;
+          Break;
+        end;
+      if First >= 0 then
+      begin
+        SX := Xs[Start + First];
+        SY := Ys[Start + First];
+      end
+      else
+      begin
+        SX := (Xs[Start] + Xs[EndPts[K]]) / 2;
+        SY := (Ys[Start] + Ys[EndPts[K]]) / 2;
+      end;
+      Path := Path + GlyphPathNum(SX) + ' ' + GlyphPathNum(SY) + ' m'#10;
+      CurX := SX;
+      CurY := SY;
+      HasCtl := False;
+      CtlX := 0;
+      CtlY := 0;
+      // The points after the start, round to it
+      for I := 1 to Count do
+      begin
+        if First >= 0 then
+        begin
+          R := Start + (First + I) mod Count;
+          QX := Xs[R];
+          QY := Ys[R];
+          OnPt := Flags[R] and ON_CURVE <> 0;
+        end
+        else if I < Count then
+        begin
+          QX := Xs[Start + I - 1];
+          QY := Ys[Start + I - 1];
+          OnPt := False;
+        end
+        else
+        begin
+          // The last off-curve point, then back to the start
+          QX := Xs[Start + Count - 1];
+          QY := Ys[Start + Count - 1];
+          OnPt := False;
+        end;
+        if OnPt then
+        begin
+          if HasCtl then
+            QuadTo(CtlX, CtlY, QX, QY)
+          else
+          begin
+            Path := Path + GlyphPathNum(QX) + ' ' + GlyphPathNum(QY) +
+              ' l'#10;
+            CurX := QX;
+            CurY := QY;
+          end;
+          HasCtl := False;
+        end
+        else
+        begin
+          if HasCtl then
+          begin
+            TX := (CtlX + QX) / 2;
+            TY := (CtlY + QY) / 2;
+            QuadTo(CtlX, CtlY, TX, TY);
+          end;
+          CtlX := QX;
+          CtlY := QY;
+          HasCtl := True;
+        end;
+      end;
+      if HasCtl then
+        QuadTo(CtlX, CtlY, SX, SY);
+      Path := Path + 'h'#10;
+      Start := EndPts[K] + 1;
+    end;
+  end
+  else if Contours < 0 then
+  begin
+    // Composite: each component with its offset and transform
+    P := Off + 10;
+    repeat
+      if P + 4 > Last then Exit;
+      CompFlags := ReadU16(P);
+      CompGlyph := ReadU16(P + 2);
+      Inc(P, 4);
+      if CompFlags and ARG_1_AND_2_ARE_WORDS <> 0 then
+      begin
+        E := ReadI16(P);
+        F := ReadI16(P + 2);
+        Inc(P, 4);
+      end
+      else
+      begin
+        E := ShortInt(ReadU8(P));
+        F := ShortInt(ReadU8(P + 1));
+        Inc(P, 2);
+      end;
+      // Point numbers instead of offsets (ARGS_ARE_XY_VALUES clear): not
+      // used by the fonts here, the component is put at the origin
+      if CompFlags and $0002 = 0 then
+      begin
+        E := 0;
+        F := 0;
+      end;
+      A := 1;
+      B := 0;
+      C := 0;
+      D := 1;
+      if CompFlags and WE_HAVE_A_SCALE <> 0 then
+      begin
+        A := ReadF2Dot14(P);
+        D := A;
+        Inc(P, 2);
+      end
+      else if CompFlags and WE_HAVE_AN_X_AND_Y_SCALE <> 0 then
+      begin
+        A := ReadF2Dot14(P);
+        D := ReadF2Dot14(P + 2);
+        Inc(P, 4);
+      end
+      else if CompFlags and WE_HAVE_A_TWO_BY_TWO <> 0 then
+      begin
+        A := ReadF2Dot14(P);
+        B := ReadF2Dot14(P + 2);
+        C := ReadF2Dot14(P + 4);
+        D := ReadF2Dot14(P + 6);
+        Inc(P, 8);
+      end;
+      // The component's transform, then M
+      Sub[0] := M[0] * A + M[2] * B;
+      Sub[1] := M[1] * A + M[3] * B;
+      Sub[2] := M[0] * C + M[2] * D;
+      Sub[3] := M[1] * C + M[3] * D;
+      Sub[4] := M[0] * E + M[2] * F + M[4];
+      Sub[5] := M[1] * E + M[3] * F + M[5];
+      AppendGlyphPath(CompGlyph, Sub, Depth + 1, Path);
+    until CompFlags and MORE_COMPONENTS = 0;
+  end;
 end;
 
 function TPixieTrueTypeFont.GetGlyphWidth(GlyphId: UInt16): UInt16;

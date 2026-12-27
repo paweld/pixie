@@ -961,7 +961,7 @@ var
   Resolved: TPixieFontDescription;
   Registry: TPixieFontFaceRegistry;
   I, Start, Len: Integer;
-  Part: string;
+  Part, Raw, List: string;
   Entry: TPixieFontFaceEntry;
 begin
   Resolved := Descr;
@@ -971,14 +971,19 @@ begin
     if Registry.Entries.Count > 0 then
     begin
       // Split family list; the first family with an @font-face entry is
-      // substituted with the name of its best matching font
+      // substituted with the name of its best matching font. The families
+      // after it stay in the list, those with an @font-face entry also
+      // substituted: a canvas takes a run it does not draw in the first
+      // font (an emoji, D2D) from a later family of the list.
+      List := '';
       Len := Length(Descr.Family);
       Start := 1;
       for I := 1 to Len + 1 do
       begin
         if (I > Len) or (Descr.Family[I] = ',') then
         begin
-          Part := Trim(Copy(Descr.Family, Start, I - Start));
+          Raw := Trim(Copy(Descr.Family, Start, I - Start));
+          Part := Raw;
           if (Length(Part) >= 2) and
              ((Part[1] = '''') or (Part[1] = '"')) then
             Part := Copy(Part, 2, Length(Part) - 2);
@@ -986,12 +991,16 @@ begin
           if Part = '' then Continue;
           Entry := MatchFontFace(Registry, Part, Descr.Weight, Descr.Style);
           if Entry <> nil then
-          begin
-            Resolved.Family := Entry.InternalName;
-            Break;
-          end;
+            Raw := '"' + Entry.InternalName + '"'
+          else if List = '' then
+            Continue;
+          if List <> '' then
+            List := List + ', ';
+          List := List + Raw;
         end;
       end;
+      if List <> '' then
+        Resolved.Family := List;
     end;
   end;
   Result := PtrUInt(FCanvas.CreateFont(Resolved, Metrics));

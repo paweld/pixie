@@ -122,6 +122,9 @@ type
     TtFont: TPixieTrueTypeFont;
     Face: TPixiePdfFontFace;
     FamilyName: string;
+    // The CSS font-family list the font was made for (the view draws runs
+    // of emoji and text presentation in a family of the list)
+    CssFamily: string;
     FontSize: TPixiePixel;
     DecorationLine: Integer;
     Metrics: TPixieFontMetrics;
@@ -882,11 +885,17 @@ begin
   Result.TtFont := TtFont;
   Result.PdfName := AllocFontName;
   // Colour bitmaps: drawn by FreeType (GTK, Qt) and Core Text in place of
-  // the outlines; the D2D canvas draws text without colour fonts, so the
-  // outlines of a font that has them
+  // the outlines; the D2D canvas asks Direct2D for colour glyphs (Windows
+  // 8.1 and later, ColorGlyphs >= 0), which draws the colour bitmaps (sbix)
+  // in place of the outlines too (measured on Windows 10: the WIC render
+  // target of pixmeas); without colour glyphs only the fonts that have no
+  // outlines are drawn as bitmaps
   {$IFDEF FPC}
   {$IFDEF MSWINDOWS}
-  Result.Bitmaps := TtFont.IsBitmapOnly;
+  if FMatcher.ColorGlyphs >= 0 then
+    Result.Bitmaps := TtFont.HasColorBitmaps
+  else
+    Result.Bitmaps := TtFont.IsBitmapOnly;
   {$ELSE}
   Result.Bitmaps := TtFont.HasColorBitmaps;
   {$ENDIF}
@@ -1187,7 +1196,7 @@ begin
     Result := nil;
     if not FMatcher.MatchFallback(Primary.FamilyName, Primary.Weight,
       Primary.Italic, Codepoint, M, FbScale, Selector,
-      Primary.FontSize) then Exit;
+      Primary.FontSize, Primary.CssFamily) then Exit;
     TtFont := MatchedFont(M);
     // The face of the text, unless the view draws it at another size
     // (Qt: a face of colour bitmaps, see TPixieFontMatcher.MatchFallback)
@@ -1423,7 +1432,7 @@ begin
     Result := TPixiePdfShaped.Create;
     Info.Sequences.Add(Seq, Result);
     if FMatcher.Shape(Info.FamilyName, Info.Weight, Info.Italic,
-      Info.FontSize, Seq, R) then
+      Info.FontSize, Seq, R, Info.CssFamily) then
     begin
       Result.Valid := True;
       Result.Width := R.Width;
@@ -1476,13 +1485,19 @@ var
   F: TPixiePdfFontInfo;
   G: UInt16;
   CG: TPixiePdfColorGlyph;
+  First: UInt32;
 begin
+  // The glyphs of the sequence stand for its first character in the
+  // ToUnicode map (a glyph of no character would be read as the character
+  // of its glyph id by PDFium, which can turn the text to right-to-left)
+  I := 1;
+  First := ReadUtf8Char(Text, I);
   EmitLn('/Span << /ActualText <FEFF' + PdfUtf16Hex(Text) + '> >> BDC');
   for I := 0 to High(Sh.Glyphs) do
   begin
     F := Sh.Glyphs[I].Font;
     G := Sh.Glyphs[I].Glyph;
-    RegisterFontUsedGlyph(F, G, 0);
+    RegisterFontUsedGlyph(F, G, First);
     if F.Face.Colr then
     begin
       CG := ColorGlyph(F, G, Color);
@@ -2822,7 +2837,8 @@ begin
        (Info.DecorationLine = Descr.DecorationLine) and
        (Info.SyntheticBold = Synthetic) and
        (Info.SyntheticOblique = Oblique) and
-       (Info.FamilyName = Family) and (Info.Weight = Descr.Weight) and
+       (Info.FamilyName = Family) and (Info.CssFamily = Descr.Family) and
+       (Info.Weight = Descr.Weight) and
        (Info.Italic = (Descr.Style = fstItalic)) then
     begin
       Metrics := Info.Metrics;
@@ -2834,6 +2850,7 @@ begin
   Info := TPixiePdfFontInfo.Create;
   Info.TtFont := TtFont;
   Info.FamilyName := Family;
+  Info.CssFamily := Descr.Family;
   Info.FontSize := Descr.Size;
   Info.DecorationLine := Descr.DecorationLine;
   Info.SyntheticBold := Synthetic;
@@ -3830,7 +3847,7 @@ var
   V: TPdfColrValues;
   Saved: TPdfColrMatrix;
   M: TPdfColrMatrix;
-  Child: AnsiString;
+  Child, GlyphPath: AnsiString;
 begin
   Result := '';
   if P = nil then Exit;
@@ -3859,10 +3876,23 @@ begin
         Child := Paint(P.Children[0]);
         if Child <> '' then
         begin
-          Canvas.RegisterFontUsedGlyph(Font, P.Glyph, 0);
-          Result := 'q BT /C ' + AnsiString(IntToStr(Font.TtFont.UnitsPerEm)) +
-            ' Tf 7 Tr <' + AnsiString(IntToHex(P.Glyph, 4)) + '> Tj ET'#10 +
-            Child + 'Q'#10;
+          // The outline of the glyph as a path clips the paint. A glyph of
+          // text in the clipping mode would do the same, but readers take
+          // it for text: PDFium (Edge, Chrome) puts its glyph id in the
+          // text of the page, ActualText or not.
+          if Font.TtFont.GetGlyphPdfPath(P.Glyph, GlyphPath) then
+          begin
+            if GlyphPath <> '' then
+              Result := 'q ' + GlyphPath + 'W n'#10 + Child + 'Q'#10;
+          end
+          else
+          begin
+            // No glyf table (CFF outlines): a glyph of the font
+            Canvas.RegisterFontUsedGlyph(Font, P.Glyph, 0);
+            Result := 'q BT /C ' +
+              AnsiString(IntToStr(Font.TtFont.UnitsPerEm)) + ' Tf 7 Tr <' +
+              AnsiString(IntToHex(P.Glyph, 4)) + '> Tj ET'#10 + Child + 'Q'#10;
+          end;
         end;
       end;
     cpkClip:
@@ -4157,6 +4187,8 @@ var
   CG: TPixiePdfColorGlyph;
   Start, K: Integer;
   Sh: TPixiePdfShaped;
+  Other: Boolean;
+  LayoutBaseline: Single;
 begin
   if Handle = 0 then Exit;
   // Off the page (only where no matrix moved the coordinates)
@@ -4199,6 +4231,32 @@ begin
         if Asc = 0 then
           Asc := Info.RunAscent;
         TextY := Y + Asc;
+      end;
+    pvbLayout:
+      begin
+        // The view lays the text out with the faces of its characters: a
+        // face of the font fallback or of an emoji sequence can make the
+        // line higher than the font, and its baseline lower. Only then is
+        // the text system asked (one layout of the text).
+        TextY := Y + Info.TtFont.Ascent * Scale;
+        Other := False;
+        I := 1;
+        Len := Length(Text);
+        while (I <= Len) and not Other do
+        begin
+          Start := I;
+          Codepoint := ReadUtf8Char(Text, I);
+          if Codepoint = 0 then Break;
+          if ShapedSequence(Info, Text, Start, I) <> nil then
+            Other := True
+          else if not IsVariationSelector(Codepoint) and
+            (FontForChar(Info, Codepoint, PeekUtf8Char(Text, I)) <> Info) then
+            Other := True;
+        end;
+        if Other and FMatcher.TextBaseline(Info.FamilyName, Info.Weight,
+          Info.Italic, Info.FontSize, Text, LayoutBaseline,
+          Info.CssFamily) then
+          TextY := Y + LayoutBaseline;
       end;
   else
     TextY := Y + Info.TtFont.Ascent * Scale;
