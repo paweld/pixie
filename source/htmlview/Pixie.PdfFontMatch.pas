@@ -174,7 +174,7 @@ implementation
 
 {$IFDEF PIXIE_PDF_FONTCONFIG}
 uses
-  dynlibs
+  dynlibs, Pixie.FontDescription
   {$IFDEF PIXIE_PDF_QT6}, qt6{$ELSE}{$IFDEF PIXIE_PDF_QT}, qt5{$ENDIF}{$ENDIF}
   {$IFDEF PIXIE_PDF_QT}, Pixie.Utf8{$ENDIF};
 {$ENDIF}
@@ -1759,6 +1759,11 @@ type
     Data: Pointer;
     Next, Prev: PPdfGList;
   end;
+  PPdfPangoAttribute = ^TPdfPangoAttribute;
+  TPdfPangoAttribute = record
+    Klass: Pointer;
+    StartIndex, EndIndex: LongWord;
+  end;
 
 var
   GFcTried: Boolean = False;
@@ -1831,6 +1836,10 @@ var
     ItemLength: LongInt; ParagraphText: PAnsiChar;
     ParagraphLength: LongInt; Analysis: Pointer;
     Glyphs: PPdfPangoGlyphString; Flags: LongInt); cdecl;
+  pango_attr_family_new: function(Family: PAnsiChar): PPdfPangoAttribute;
+    cdecl;
+  pango_attr_list_insert: procedure(List: Pointer;
+    Attr: PPdfPangoAttribute); cdecl;
 
   g_list_free: procedure(List: PPdfGList); cdecl;
   g_object_unref: procedure(Obj: Pointer); cdecl;
@@ -1990,6 +1999,10 @@ begin
         'pango_context_set_round_glyph_positions');
       @pango_shape_with_flags := GetProcedureAddress(GPdfPangoLib,
         'pango_shape_with_flags');
+      @pango_attr_family_new := GetProcedureAddress(GPdfPangoLib,
+        'pango_attr_family_new');
+      @pango_attr_list_insert := GetProcedureAddress(GPdfPangoLib,
+        'pango_attr_list_insert');
     end;
   end;
   Result := GPangoOk;
@@ -2032,7 +2045,17 @@ type
     FDirty: Boolean;
     // MatchFile of a fallback file: the same for all its characters
     FFileMatches: TDictionary<string, TPixieFallbackMatch>;
+    // The families of CSS lists, as the Cairo canvas has them
+    FFamilyLists: TObjectDictionary<string, TPixieFcFamilies>;
     procedure FreeConfig;
+    function FamilyList(const Families, Name: string; Weight: Integer;
+      Italic: Boolean): TPixieFcFamilies;
+    function ListFont(List: TPixieFcFamilies; Index, Weight: Integer;
+      Italic: Boolean; Size: Single): Pointer;
+  public
+    // The layers of colour glyphs the view draws in colour (ColorGlyphs)
+    ColorLevel: Integer;
+  private
     function Update: Boolean;
     function UpdatePango: Boolean;
     function VariationOf(P: PFcPattern; Index: LongInt): string;
@@ -2053,11 +2076,12 @@ type
       out M: TPixieFontMatch): Boolean;
     function MatchFallback(const Name: string; Weight: Integer;
       Italic: Boolean; Codepoint, Selector: UInt32;
-      out M: TPixieFontMatch): Boolean;
+      out M: TPixieFontMatch; const Families: string): Boolean;
     function ViewMetrics(const Name: string; Weight: Integer;
       Italic: Boolean; Size: Single; out VM: TPixieViewMetrics): Boolean;
     function Shape(const Name: string; Weight: Integer; Italic: Boolean;
-      Size: Single; const Text: string; out R: TPixieShapedText): Boolean;
+      Size: Single; const Text: string; out R: TPixieShapedText;
+      const Families: string): Boolean;
   end;
 
 // The Pango font description the Cairo canvas makes (size in pixels)
@@ -2102,6 +2126,8 @@ begin
   inherited Create;
   FFiles := TStringList.Create;
   FFileMatches := TDictionary<string, TPixieFallbackMatch>.Create;
+  FFamilyLists := TObjectDictionary<string, TPixieFcFamilies>.Create(
+    [doOwnsValues]);
   FDir := IncludeTrailingPathDelimiter(GetTempDir(False)) +
     'pixie-pdffonts-' + IntToStr(GetProcessID) + '-' +
     IntToHex(PtrUInt(Self), 1) + PathDelim;
@@ -2114,6 +2140,7 @@ var
 begin
   FreeConfig;
   FFileMatches.Free;
+  FFamilyLists.Free;
   for I := 0 to FFiles.Count - 1 do
     DeleteFile(FFiles[I]);
   if FFiles.Count > 0 then
@@ -2124,6 +2151,8 @@ end;
 
 procedure TPdfFcMatcher.FreeConfig;
 begin
+  if FFamilyLists <> nil then
+    FFamilyLists.Clear;
   if FContext <> nil then
     g_object_unref(FContext);
   if FFontMap <> nil then
@@ -2405,25 +2434,120 @@ begin
   Result := True;
 end;
 
+// As CheckCairoFont and CheckQtFont: the text system substitutes any name
+function PdfFcCheckFamily(const Name: string): Boolean;
+begin
+  Result := True;
+end;
+
+// The families of a CSS list as the Cairo canvas has them (Name: the
+// family of the font, the first one)
+function TPdfFcMatcher.FamilyList(const Families, Name: string;
+  Weight: Integer; Italic: Boolean): TPixieFcFamilies;
+var
+  Key: string;
+  Names: TPixieStringArray;
+begin
+  Result := nil;
+  if (Families = '') or not Update then Exit;
+  Key := LowerCase(Families) + #1 + LowerCase(Name) + #1 +
+    IntToStr(Weight) + #1 + IntToStr(Ord(Italic));
+  if FFamilyLists.TryGetValue(Key, Result) then Exit;
+  // At least one family (the platform default if none)
+  Names := PixieResolveFontFamilies(Families, PdfFcCheckFamily);
+  Names[0] := Name;
+  Result := TPixieFcFamilies.Create(FConfig, Names, Weight, Italic,
+    ColorLevel);
+  FFamilyLists.Add(Key, Result);
+end;
+
+// The Pango font of family Index of a list (a reference)
+function TPdfFcMatcher.ListFont(List: TPixieFcFamilies; Index,
+  Weight: Integer; Italic: Boolean; Size: Single): Pointer;
+var
+  Desc: Pointer;
+begin
+  Desc := PdfPangoDescription(List.Names[Index], Weight, Italic, Size);
+  Result := pango_font_map_load_font(FFontMap, FContext, Desc);
+  pango_font_description_free(Desc);
+end;
+
+// The families of the runs of a text as the Cairo canvas sets them
+function PdfFamilyAttrs(List: TPixieFcFamilies;
+  const Runs: TPixieFamilyRuns): Pointer;
+var
+  Attr: PPdfPangoAttribute;
+  I: Integer;
+begin
+  Result := pango_attr_list_new();
+  if not Assigned(pango_attr_family_new) or
+     not Assigned(pango_attr_list_insert) then
+    Exit;
+  for I := 0 to High(Runs) do
+  begin
+    Attr := pango_attr_family_new(
+      PAnsiChar(UTF8Encode(List.Names[Runs[I].Family])));
+    Attr^.StartIndex := Runs[I].Start;
+    Attr^.EndIndex := Runs[I].Start + Runs[I].Len;
+    pango_attr_list_insert(Result, Attr);
+  end;
+end;
+
+// The run of emoji or text presentation whose font the canvas sets
+// (SetFont) an item of a text is in: -1 none
+function PdfEmojiRunOf(const Runs: TPixieFamilyRuns;
+  Item: PPdfPangoItem): Integer;
+var
+  I: Integer;
+begin
+  for I := 0 to High(Runs) do
+    if Runs[I].SetFont and (Item^.Offset >= Runs[I].Start) and
+       (Item^.Offset + Item^.Length <= Runs[I].Start + Runs[I].Len) then
+      Exit(I);
+  Result := -1;
+end;
+
+// The face of the font fallback of the view for the character (with its
+// selector), and through the families of the CSS list (as the Cairo
+// canvas: SetLayoutText)
 function TPdfFcMatcher.MatchFallback(const Name: string; Weight: Integer;
   Italic: Boolean; Codepoint, Selector: UInt32;
-  out M: TPixieFontMatch): Boolean;
+  out M: TPixieFontMatch; const Families: string): Boolean;
 var
-  Desc, Attrs: Pointer;
+  Desc, Attrs, Font: Pointer;
   Items, L: PPdfGList;
   Item: PPdfPangoItem;
   Text: AnsiString;
+  List: TPixieFcFamilies;
+  Runs: TPixieFamilyRuns;
 begin
   Result := False;
   if not UpdatePango then Exit;
-  Desc := PdfPangoDescription(Name, Weight, Italic, 16);
-  pango_context_set_font_description(FContext, Desc);
-  pango_font_description_free(Desc);
   // With its variation selector, as the view gives Pango the text: the
   // emoji presentation (U+FE0F) makes an emoji run of another font
   Text := CodepointToUtf8(Codepoint);
   if Selector <> 0 then
     Text := Text + CodepointToUtf8(Selector);
+  // A family of the list draws it: the font of that family
+  List := FamilyList(Families, Name, Weight, Italic);
+  if List <> nil then
+  begin
+    Runs := List.Runs(string(Text));
+    if (Runs <> nil) and (Runs[0].Start = 0) then
+    begin
+      Font := ListFont(List, Runs[0].Family, Weight, Italic, 16);
+      if Font <> nil then
+      begin
+        Result := FaceOfFont(List.Names[Runs[0].Family], Weight, Italic,
+          Font, 16, M);
+        g_object_unref(Font);
+        Exit;
+      end;
+    end;
+  end;
+  Desc := PdfPangoDescription(Name, Weight, Italic, 16);
+  pango_context_set_font_description(FContext, Desc);
+  pango_font_description_free(Desc);
   Attrs := pango_attr_list_new();
   Items := pango_itemize(FContext, PAnsiChar(Text), 0, Length(Text), Attrs,
     nil);
@@ -2446,7 +2570,7 @@ end;
 // Cairo canvas shapes them (HarfBuzz, positions not rounded)
 function TPdfFcMatcher.Shape(const Name: string; Weight: Integer;
   Italic: Boolean; Size: Single; const Text: string;
-  out R: TPixieShapedText): Boolean;
+  out R: TPixieShapedText; const Families: string): Boolean;
 var
   Desc, Attrs: Pointer;
   Items, L: PPdfGList;
@@ -2456,8 +2580,11 @@ var
   U: UTF8String;
   M: TPixieFontMatch;
   Pen: Single;
-  I, N: Integer;
+  I, N, E: Integer;
   Ok: Boolean;
+  List: TPixieFcFamilies;
+  Runs: TPixieFamilyRuns;
+  FaceName: string;
 begin
   Result := False;
   R.Found := False;
@@ -2468,7 +2595,15 @@ begin
   Desc := PdfPangoDescription(Name, Weight, Italic, Size);
   pango_context_set_font_description(FContext, Desc);
   pango_font_description_free(Desc);
-  Attrs := pango_attr_list_new();
+  // The families of the runs of the list, as the Cairo canvas sets them
+  Runs := nil;
+  List := FamilyList(Families, Name, Weight, Italic);
+  if List <> nil then
+    Runs := List.Runs(Text);
+  if Runs <> nil then
+    Attrs := PdfFamilyAttrs(List, Runs)
+  else
+    Attrs := pango_attr_list_new();
   Items := pango_itemize(FContext, PAnsiChar(U), 0, Length(U), Attrs, nil);
   pango_attr_list_unref(Attrs);
   if Items = nil then Exit;
@@ -2479,9 +2614,25 @@ begin
   while L <> nil do
   begin
     Item := PPdfPangoItem(L^.Data);
+    FaceName := Name;
+    // A run of emoji or text presentation of a family of the list: the
+    // font of that family (TPixieCairoCanvas.SetEmojiFonts)
+    if Item <> nil then
+    begin
+      E := PdfEmojiRunOf(Runs, Item);
+      if E >= 0 then
+      begin
+        FaceName := List.Names[Runs[E].Family];
+        if Item^.Analysis.Font <> nil then
+          g_object_unref(Item^.Analysis.Font);
+        Item^.Analysis.Font := ListFont(List, Runs[E].Family, Weight,
+          Italic, Size);
+      end;
+    end;
     // Glyphs of a right-to-left run are in visual order: not handled here
     if (Item = nil) or Odd(Item^.Analysis.Level) or
-       not FaceOfFont(Name, Weight, Italic, Item^.Analysis.Font, Size, M) then
+       not FaceOfFont(FaceName, Weight, Italic, Item^.Analysis.Font, Size,
+       M) then
       Ok := False;
     if Ok then
     begin
@@ -2890,10 +3041,11 @@ type
       PixelSize: Integer; out M: TPixieFontMatch): Boolean;
     function MatchFallback(const Name: string; Weight: Integer;
       Italic: Boolean; PixelSize: Integer; Codepoint, Selector: UInt32;
-      out M: TPixieFontMatch; out Scale: Single): Boolean;
+      out M: TPixieFontMatch; out Scale: Single;
+      const Families: string): Boolean;
     function Shape(const Name: string; Weight: Integer; Italic: Boolean;
       PixelSize: Integer; const Text: string;
-      out R: TPixieShapedText): Boolean;
+      out R: TPixieShapedText; const Families: string): Boolean;
     function ViewMetrics(const Name: string; Weight: Integer;
       Italic: Boolean; Size: Single; out VM: TPixieViewMetrics): Boolean;
   end;
@@ -3169,16 +3321,31 @@ type
     Ascent, Width: Double;
   end;
 
-procedure PdfQtLayout(F: QFontH; const Text: WideString; out R: TPdfQtRuns);
+// Own: a run in the font of a family of the list, laid out as the Qt
+// canvas does (from Qt 6.9 without the emoji parsing of Qt: QtOwnOption)
+procedure PdfQtLayout(F: QFontH; const Text: WideString; out R: TPdfQtRuns;
+  Own: Boolean = False);
 var
   L: QTextLayoutH;
   Line: QTextLineH;
+  {$IFDEF PIXIE_PDF_QT6}
+  Opt: QTextOptionH;
+  {$ENDIF}
 begin
   R.Runs := nil;
   R.Ascent := 0;
   R.Width := 0;
   L := QTextLayout_Create(@Text, F, nil);
   try
+    {$IFDEF PIXIE_PDF_QT6}
+    if Own then
+    begin
+      Opt := QTextOption_Create();
+      QTextOption_setFlags(Opt, $40); // QTextOption::DisableEmojiParsing
+      QTextLayout_setTextOption(L, Opt);
+      QTextOption_Destroy(Opt);
+    end;
+    {$ENDIF}
     QTextLayout_beginLayout(L);
     Line := QTextLine_Create();
     try
@@ -3243,7 +3410,8 @@ end;
 // presentation with the font of the generic family "emoji" (EmojiFamily).
 function TPdfQtMatcher.MatchFallback(const Name: string; Weight: Integer;
   Italic: Boolean; PixelSize: Integer; Codepoint, Selector: UInt32;
-  out M: TPixieFontMatch; out Scale: Single): Boolean;
+  out M: TPixieFontMatch; out Scale: Single;
+  const Families: string): Boolean;
 var
   F: QFontH;
   R: TPdfQtRuns;
@@ -3253,15 +3421,36 @@ var
   U: string;
   I, First: Integer;
   X, FirstX: Double;
+  List: TPixieFcFamilies;
+  Runs: TPixieFamilyRuns;
+  Own: Boolean;
 begin
   Result := False;
   Scale := 1;
+  Own := False;
   if not Update then Exit;
   U := '';
   AppendUtf8Char(U, Codepoint);
   if Selector <> 0 then
     AppendUtf8Char(U, Selector);
-  if PdfQtEmojiRuns and PdfIsEmojiText(U) then
+  Runs := nil;
+  List := FamilyList(Families, Name, Weight, Italic);
+  if List <> nil then
+    Runs := List.Runs(U);
+  if (Runs <> nil) and (Runs[0].Start = 0) then
+  begin
+    // A run of a family of the list, in the font of that family as the
+    // Qt canvas draws it (QtSegments; a run of emoji presentation without
+    // U+FE0F)
+    F := NewFont(List.FontFamily(Runs[0].Family), Weight, Italic, PixelSize);
+    Own := True;
+    if Runs[0].Emoji or PdfQtEmojiRuns then
+      if Selector = $FE0F then
+        Selector := 0;
+    if Runs[0].SetFont and (Selector = $FE0E) then
+      Selector := 0;
+  end
+  else if PdfQtEmojiRuns and PdfIsEmojiText(U) then
   begin
     // A run of emoji presentation of the Qt canvas, without U+FE0F as the
     // canvas gives it to Qt
@@ -3277,7 +3466,7 @@ begin
       Selector := 0;
   end;
   try
-    PdfQtLayout(F, PdfQtText(Codepoint, Selector), R);
+    PdfQtLayout(F, PdfQtText(Codepoint, Selector), R, Own);
   finally
     QFont_Destroy(F);
   end;
@@ -3355,7 +3544,7 @@ end;
 // the line)
 function TPdfQtMatcher.Shape(const Name: string; Weight: Integer;
   Italic: Boolean; PixelSize: Integer; const Text: string;
-  out R: TPixieShapedText): Boolean;
+  out R: TPixieShapedText; const Families: string): Boolean;
 var
   F: QFontH;
   W: WideString;
@@ -3367,13 +3556,36 @@ var
   Glyph: LongWord;
   Pos: PPdfQtPointF;
   Ok: Boolean;
+  List: TPixieFcFamilies;
+  FRuns: TPixieFamilyRuns;
+  Own: Boolean;
 begin
   Result := False;
+  Own := False;
   R.Found := False;
   R.Glyphs := nil;
   R.Width := 0;
   if (Text = '') or not Update then Exit;
-  if PdfQtEmojiRuns and PdfIsEmojiText(Text) then
+  FRuns := nil;
+  List := FamilyList(Families, Name, Weight, Italic);
+  if List <> nil then
+    FRuns := List.Runs(Text);
+  if (FRuns <> nil) and (FRuns[0].Start = 0) and
+     (FRuns[0].Len = Length(Text)) then
+  begin
+    // A run of a family of the list (QtSegments)
+    F := NewFont(List.FontFamily(FRuns[0].Family), Weight, Italic, PixelSize);
+    Own := True;
+    if FRuns[0].Emoji then
+      W := UTF8Decode(StringReplace(Text, #$EF#$B8#$8F, '',
+        [rfReplaceAll]))
+    else if FRuns[0].SetFont then
+      W := UTF8Decode(StringReplace(Text, #$EF#$B8#$8E, '',
+        [rfReplaceAll]))
+    else
+      W := UTF8Decode(Text);
+  end
+  else if PdfQtEmojiRuns and PdfIsEmojiText(Text) then
   begin
     // A run of emoji presentation of the Qt canvas, without U+FE0F as the
     // canvas gives it to Qt
@@ -3386,7 +3598,7 @@ begin
     W := UTF8Decode(Text);
   end;
   try
-    PdfQtLayout(F, W, Runs);
+    PdfQtLayout(F, W, Runs, Own);
   finally
     QFont_Destroy(F);
   end;
@@ -4206,6 +4418,11 @@ begin
   {$IFDEF PIXIE_PDF_CORETEXT}
   FImpl := TPdfCTMatcher.Create;
   {$ENDIF}
+  {$IFDEF PIXIE_PDF_FONTCONFIG}
+  // The families of CSS lists take colour fonts the view draws in colour
+  if FImpl <> nil then
+    TPdfFcMatcher(FImpl).ColorLevel := ColorGlyphs;
+  {$ENDIF}
 end;
 
 destructor TPixieFontMatcher.Destroy;
@@ -4366,9 +4583,7 @@ begin
   {$IFDEF PIXIE_PDF_CORETEXT}
   Key := Key + ':' + FloatToStr(Size);
   {$ENDIF}
-  {$IFDEF MSWINDOWS}
   Key := Key + ':' + LowerCase(Families);
-  {$ENDIF}
   if FFallbacks.TryGetValue(Key, F) then
   begin
     M := F.M;
@@ -4381,10 +4596,10 @@ begin
   {$ENDIF}
   {$IF DEFINED(PIXIE_PDF_QT)}
   Result := TPdfQtMatcher(FImpl).MatchFallback(Family, Weight, Italic,
-    Round(Size), Codepoint, Selector, M, Scale);
+    Round(Size), Codepoint, Selector, M, Scale, Families);
   {$ELSEIF DEFINED(PIXIE_PDF_FONTCONFIG)}
   Result := TPdfFcMatcher(FImpl).MatchFallback(Family, Weight, Italic,
-    Codepoint, Selector, M);
+    Codepoint, Selector, M, Families);
   {$ENDIF}
   {$IFDEF PIXIE_PDF_CORETEXT}
   Result := TPdfCTMatcher(FImpl).MatchFallback(Family, Weight, Italic, Size,
@@ -4437,9 +4652,7 @@ begin
   if FImpl = nil then Exit;
   Key := LowerCase(Family) + ':' + IntToStr(Weight) + ':' +
     IntToStr(Ord(Italic)) + ':' + FloatToStr(Size) + ':' + Text;
-  {$IFDEF MSWINDOWS}
   Key := Key + #1 + LowerCase(Families);
-  {$ENDIF}
   if FShapes.TryGetValue(Key, R) then
     Exit(R.Found);
   {$IFDEF MSWINDOWS}
@@ -4447,9 +4660,11 @@ begin
     Families);
   {$ENDIF}
   {$IF DEFINED(PIXIE_PDF_QT)}
-  TPdfQtMatcher(FImpl).Shape(Family, Weight, Italic, Round(Size), Text, R);
+  TPdfQtMatcher(FImpl).Shape(Family, Weight, Italic, Round(Size), Text, R,
+    Families);
   {$ELSEIF DEFINED(PIXIE_PDF_FONTCONFIG)}
-  TPdfFcMatcher(FImpl).Shape(Family, Weight, Italic, Size, Text, R);
+  TPdfFcMatcher(FImpl).Shape(Family, Weight, Italic, Size, Text, R,
+    Families);
   {$ENDIF}
   {$IFDEF PIXIE_PDF_CORETEXT}
   TPdfCTMatcher(FImpl).Shape(Family, Weight, Italic, Size, Text, R);

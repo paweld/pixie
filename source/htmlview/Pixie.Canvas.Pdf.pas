@@ -77,6 +77,12 @@ type
     ColrStates: TDictionary<AnsiString, AnsiString>;
     ColrExtGState, ColrShading, ColrXObject: AnsiString;
     ColrNames: Integer;
+    // Colour glyphs without an outline of their own: the glyph of their
+    // layers that draws their invisible text (CIDToGIDMap)
+    TextGlyphs: TDictionary<UInt16, UInt16>;
+    // The text of the glyphs of sequences (ToUnicode): by glyph id, by
+    // PdfGlyphCode or glyph id in a font of colour bitmaps
+    SeqTexts: TDictionary<UInt32, string>;
     constructor Create;
     destructor Destroy; override;
   end;
@@ -283,6 +289,8 @@ type
       const Color: TPixieWebColor);
     procedure DrawShaped(Sh: TPixiePdfShaped; const Text: string;
       X, BaselineY: Single; const Color: TPixieWebColor);
+    function SequenceGlyph(F: TPixiePdfFontInfo; G: UInt16;
+      const Text: string): Boolean;
     function FindFallbackFontInfo(Primary: TPixiePdfFontInfo;
       Codepoint: UInt32; Selector: UInt32 = 0): TPixiePdfFontInfo;
     procedure FaceSimulations(TtFont: TPixieTrueTypeFont;
@@ -467,6 +475,8 @@ end;
 
 destructor TPixiePdfFontFace.Destroy;
 begin
+  SeqTexts.Free;
+  TextGlyphs.Free;
   ColorGlyphs.Free;
   ColrStates.Free;
   ColrForms.Free;
@@ -1476,6 +1486,45 @@ begin
   end;
 end;
 
+// A sequence drawn as one glyph of no character of its own (a ligature of
+// the font): the text of the sequence becomes the text of the glyph in the
+// ToUnicode map, False if the glyph has another text
+function TPixiePdfCanvas.SequenceGlyph(F: TPixiePdfFontInfo; G: UInt16;
+  const Text: string): Boolean;
+var
+  Key, C, Cp: UInt32;
+  I: Integer;
+  S: string;
+begin
+  Result := False;
+  if F.Face.Bitmaps then
+    // Glyph codes are apart from the codes of characters
+    Key := PdfGlyphCode or G
+  else
+  begin
+    if not FaceEmbedded(F.Face) then Exit;
+    Key := G;
+    // The glyph of a character of the sequence (one with selectors)
+    I := 1;
+    while I <= Length(Text) do
+    begin
+      C := ReadUtf8Char(Text, I);
+      if C = 0 then Break;
+      if F.Face.TtFont.CharToGlyph(C) = G then Exit;
+    end;
+    // A glyph already drawn for a character
+    if F.Face.UsedGlyphs.TryGetValue(G, Cp) and (Cp <> 0) and
+      ((F.Face.SeqTexts = nil) or not F.Face.SeqTexts.ContainsKey(Key)) then
+      Exit;
+  end;
+  if F.Face.SeqTexts = nil then
+    F.Face.SeqTexts := TDictionary<UInt32, string>.Create;
+  if F.Face.SeqTexts.TryGetValue(Key, S) then
+    Exit(S = Text);
+  F.Face.SeqTexts.Add(Key, Text);
+  Result := True;
+end;
+
 // The glyphs of a shaped sequence, each where the view puts it, marked
 // with the characters of the sequence (ActualText) for the text of the PDF
 procedure TPixiePdfCanvas.DrawShaped(Sh: TPixiePdfShaped;
@@ -1486,13 +1535,21 @@ var
   G: UInt16;
   CG: TPixiePdfColorGlyph;
   First: UInt32;
+  InSpan: Boolean;
 begin
   // The glyphs of the sequence stand for its first character in the
   // ToUnicode map (a glyph of no character would be read as the character
   // of its glyph id by PDFium, which can turn the text to right-to-left)
   I := 1;
   First := ReadUtf8Char(Text, I);
-  EmitLn('/Span << /ActualText <FEFF' + PdfUtf16Hex(Text) + '> >> BDC');
+  // One glyph of a ligature: its text is the sequence, without ActualText.
+  // PDFium (Chrome) on Linux and macOS leaves out the characters beyond
+  // U+FFFF of an ActualText, and the whole text when no other is left
+  // (flags); from the ToUnicode map it reads them
+  InSpan := not ((Length(Sh.Glyphs) = 1) and
+    SequenceGlyph(Sh.Glyphs[0].Font, Sh.Glyphs[0].Glyph, Text));
+  if InSpan then
+    EmitLn('/Span << /ActualText <FEFF' + PdfUtf16Hex(Text) + '> >> BDC');
   for I := 0 to High(Sh.Glyphs) do
   begin
     F := Sh.Glyphs[I].Font;
@@ -1504,7 +1561,7 @@ begin
       if CG <> nil then
       begin
         DrawColorGlyph(F, CG, G, X + Sh.Glyphs[I].X,
-          BaselineY + Sh.Glyphs[I].Y, Color, True);
+          BaselineY + Sh.Glyphs[I].Y, Color, InSpan);
         Continue;
       end;
     end;
@@ -1519,7 +1576,8 @@ begin
       EmitTextRun(F, 0, AnsiString(LowerCase(IntToHex(G, 4))),
         X + Sh.Glyphs[I].X, BaselineY + Sh.Glyphs[I].Y, Color);
   end;
-  EmitLn('EMC');
+  if InSpan then
+    EmitLn('EMC');
   // The colour of the text again (a colour glyph sets its own)
   SetPdfColor(Color, True);
 end;
@@ -1583,6 +1641,11 @@ var
   BaseName: AnsiString;
   FullData: TBytes;
   Subset, Cff: Boolean;
+  MapObj: TPixiePdfObject;
+  Map: TBytes;
+  MaxCid: Integer;
+  MapPair: TPair<UInt16, UInt16>;
+  SeqText: string;
 begin
   // A font is also created for text that is measured but never drawn; it
   // has no glyphs and no page refers to it, so it is not written at all
@@ -1711,7 +1774,35 @@ begin
   CidFont.AddEntry('DW', '1000');
   // CFF: the charset of the subset maps the CIDs to its glyphs
   if not Cff then
-    CidFont.AddEntry('CIDToGIDMap', '/Identity');
+  begin
+    if (Face.TextGlyphs <> nil) and (Face.TextGlyphs.Count > 0) then
+    begin
+      // The codes of colour glyphs without an outline drawn by a glyph of
+      // their layers: readers (MuPDF, PDFium) leave out the text of a
+      // glyph of an empty box. The text is invisible, its glyph is not seen
+      MaxCid := 0;
+      for Pair in Face.UsedGlyphs do
+        if Pair.Key > MaxCid then
+          MaxCid := Pair.Key;
+      SetLength(Map, (MaxCid + 1) * 2);
+      for I := 0 to MaxCid do
+      begin
+        Map[I * 2] := Byte(I shr 8);
+        Map[I * 2 + 1] := Byte(I);
+      end;
+      for MapPair in Face.TextGlyphs do
+        if MapPair.Key <= MaxCid then
+        begin
+          Map[MapPair.Key * 2] := Byte(MapPair.Value shr 8);
+          Map[MapPair.Key * 2 + 1] := Byte(MapPair.Value);
+        end;
+      MapObj := FWriter.AllocObject;
+      MapObj.SetStream(Map, True);
+      CidFont.AddEntry('CIDToGIDMap', PdfRef(MapObj.Id));
+    end
+    else
+      CidFont.AddEntry('CIDToGIDMap', '/Identity');
+  end;
 
   // 5. ToUnicode CMap
   ToUnicode := FWriter.AllocObject;
@@ -1751,9 +1842,16 @@ begin
         for J := I to I + ChunkSize - 1 do
         begin
           GlyphId := SortedGlyphs[J];
-          CmapStr := CmapStr +
-            '<' + AnsiString(IntToHex(GlyphId, 4)) + '> ' +
-            '<' + CodepointToUtf16Hex(Face.UsedGlyphs[GlyphId]) + '>'#10;
+          // The glyph of a ligature: the text of its sequence
+          if (Face.SeqTexts <> nil) and
+            Face.SeqTexts.TryGetValue(GlyphId, SeqText) then
+            CmapStr := CmapStr +
+              '<' + AnsiString(IntToHex(GlyphId, 4)) + '> ' +
+              '<' + PdfUtf16Hex(SeqText) + '>'#10
+          else
+            CmapStr := CmapStr +
+              '<' + AnsiString(IntToHex(GlyphId, 4)) + '> ' +
+              '<' + CodepointToUtf16Hex(Face.UsedGlyphs[GlyphId]) + '>'#10;
         end;
         CmapStr := CmapStr + 'endbfchar'#10;
         Inc(I, ChunkSize);
@@ -2443,6 +2541,7 @@ var
   Cp: UInt32;
   G: UInt16;
   Png: TBytes;
+  SeqText: string;
 begin
   if Face.Chars.Count = 0 then Exit;
   Scale := 1000.0 / Face.TtFont.UnitsPerEm;
@@ -2453,9 +2552,16 @@ begin
     begin
       First := Page * 255;
       Count := Min(255, Face.Chars.Count - First);
-      Diffs := '[1';
-      Widths := '[';
-      Procs := '<<';
+      // Code 0: a glyph of no ink half an em wide, never drawn. Poppler
+      // (Evince, Okular) guesses the size of the glyphs of a Type 3 font
+      // from the width of its first glyph, taken for half an em: from an
+      // emoji (1.25 em) it took the text 2.5 times as large, whose box
+      // went over the row above and put the emoji of a row in other lines
+      Proc := FWriter.AllocObject;
+      Proc.SetStream(TEncoding.ASCII.GetBytes('500 0 0 0 0 0 d1'#10), True);
+      Diffs := '[0 /g0';
+      Widths := '[500 ';
+      Procs := '<< /g0 ' + PdfRef(Proc.Id);
       XObjs := '<<';
       HasBox := False;
       BL := 0; BB := 0; BR := 0; BT := 0;
@@ -2517,11 +2623,19 @@ begin
         Proc := FWriter.AllocObject;
         Proc.SetStream(TEncoding.ASCII.GetBytes(string(Ops)), True);
         Procs := Procs + ' /' + Name + ' ' + PdfRef(Proc.Id);
-        // The text of a glyph of a sequence is its ActualText
+        // The text of a glyph of a sequence is its ActualText, or the
+        // sequence for the glyph of a ligature
         if Cp and PdfGlyphCode = 0 then
         begin
           Ent := Ent + '<' + AnsiString(IntToHex(K + 1, 2)) + '> <' +
             CodepointToUtf16Hex(Cp) + '>'#10;
+          Inc(NEnt);
+        end
+        else if (Face.SeqTexts <> nil) and
+          Face.SeqTexts.TryGetValue(Cp, SeqText) then
+        begin
+          Ent := Ent + '<' + AnsiString(IntToHex(K + 1, 2)) + '> <' +
+            PdfUtf16Hex(SeqText) + '>'#10;
           Inc(NEnt);
         end;
         if (NEnt = 100) or ((K = Count - 1) and (NEnt > 0)) then
@@ -2563,7 +2677,7 @@ begin
       Font.AddEntry('CharProcs', Procs);
       Font.AddEntry('Encoding', '<< /Type /Encoding /Differences ' + Diffs +
         ' >>');
-      Font.AddEntry('FirstChar', '1');
+      Font.AddEntry('FirstChar', '0');
       Font.AddEntry('LastChar', AnsiString(IntToStr(Count)));
       Font.AddEntry('Widths', Widths);
       Font.AddEntry('Resources', '<< /XObject ' + XObjs + ' >>');
@@ -3073,10 +3187,36 @@ procedure TPixiePdfCanvas.DrawBorders(const Borders: TPixieBorders;
   procedure DrawSide(const Border: TPixieBorder;
     X1, Y1, X2, Y2: Single);
   var
-    PX1, PY1, PX2, PY2, PW: Single;
+    PX1, PY1, PX2, PY2, PW, LineW, Len, Nx, Ny, Offset: Single;
   begin
     if (Border.Width <= 0) or (Border.Style = bsNone) or
        (Border.Style = bsHidden) then Exit;
+
+    // Double: two lines of a third of the width with a third between
+    // them, as the canvases of the view draw it
+    if Border.Style = bsDouble then
+    begin
+      LineW := Border.Width / 3;
+      if LineW < 1 then
+        LineW := 1;
+      Len := Sqrt(Sqr(X2 - X1) + Sqr(Y2 - Y1));
+      if Len < 0.001 then Exit;
+      Nx := -(Y2 - Y1) / Len;
+      Ny := (X2 - X1) / Len;
+      Offset := Border.Width / 2 - LineW / 2;
+      SetPdfColor(Border.Color, False);
+      EmitLn(PdfFloat(PxToPt(LineW)) + ' w');
+      EmitLn('[] 0 d');
+      EmitLn(PdfFloat(PxToPt(X1 - Nx * Offset)) + ' ' +
+        PdfFloat(PxToY(Y1 - Ny * Offset)) + ' m ' +
+        PdfFloat(PxToPt(X2 - Nx * Offset)) + ' ' +
+        PdfFloat(PxToY(Y2 - Ny * Offset)) + ' l S');
+      EmitLn(PdfFloat(PxToPt(X1 + Nx * Offset)) + ' ' +
+        PdfFloat(PxToY(Y1 + Ny * Offset)) + ' m ' +
+        PdfFloat(PxToPt(X2 + Nx * Offset)) + ' ' +
+        PdfFloat(PxToY(Y2 + Ny * Offset)) + ' l S');
+      Exit;
+    end;
 
     PW := PxToPt(Border.Width);
     PX1 := PxToPt(X1);
@@ -3537,6 +3677,8 @@ type
     UsesFg: Boolean;
     Region: array[0..3] of Double;
     Acc: TPdfColrMatrix;
+    // The first glyph of the layers with an outline, -1 if none
+    OutlineGlyph: Integer;
     function NewName(const Prefix: AnsiString): AnsiString;
     function LocalBox(out X0, Y0, X1, Y1: Double): Boolean;
     function FillRect: AnsiString;
@@ -4407,7 +4549,11 @@ begin
           if Font.TtFont.GetGlyphPdfPath(P.Glyph, GlyphPath) then
           begin
             if GlyphPath <> '' then
+            begin
               Result := 'q ' + GlyphPath + 'W n'#10 + Child + 'Q'#10;
+              if OutlineGlyph < 0 then
+                OutlineGlyph := P.Glyph;
+            end;
           end
           else
           begin
@@ -4526,7 +4672,21 @@ begin
     end;
     W.Acc[0] := 1; W.Acc[1] := 0; W.Acc[2] := 0;
     W.Acc[3] := 1; W.Acc[4] := 0; W.Acc[5] := 0;
+    W.OutlineGlyph := -1;
     Content := W.Paint(Root);
+    // The invisible text of a glyph without an outline: drawn by a glyph of
+    // its layers (in the subset as a glyph without text)
+    if (W.OutlineGlyph >= 0) and not Face.TtFont.HasCffOutlines and
+      not Face.TtFont.HasGlyphOutline(GlyphId) then
+    begin
+      if Face.TextGlyphs = nil then
+        Face.TextGlyphs := TDictionary<UInt16, UInt16>.Create;
+      if not Face.TextGlyphs.ContainsKey(GlyphId) then
+      begin
+        Face.TextGlyphs.Add(GlyphId, UInt16(W.OutlineGlyph));
+        RegisterFontUsedGlyph(Font, UInt16(W.OutlineGlyph), 0);
+      end;
+    end;
     Result := TPixiePdfColorGlyph.Create;
     Result.Obj := FWriter.AllocObject;
     Result.Obj.AddEntry('Type', '/XObject');

@@ -25,6 +25,10 @@ type
     FontDesc: PPangoFontDescription;
     Metrics: TPixieFontMetrics;
     DecorationLine: Integer;
+    // The families of its CSS font-family list (nil: one family): runs of
+    // the text the first family has not are drawn in a later family of
+    // the list that has them (PixieFamilyRuns)
+    Families: TPixieFcFamilies;
     destructor Destroy; override;
   end;
 
@@ -81,6 +85,10 @@ type
       const R: TPixieBorderRadiuses);
     procedure SetSourceColor(const C: TPixieWebColor);
     function NewDrawLayout: PPangoLayout;
+    procedure SetLayoutText(Layout: PPangoLayout; Info: TPixieCairoFont;
+      const Text: string);
+    procedure SetEmojiFonts(Layout: PPangoLayout; Info: TPixieCairoFont;
+      const Text: string; const Runs: TPixieFamilyRuns);
     procedure ApplyDashPattern;
     procedure ClearDashPattern;
     function FillSnappedSide(const Border: TPixieBorder;
@@ -274,14 +282,47 @@ end;
 type
   TPangoContextSetRoundGlyphPositions = procedure(Context: PPangoContext;
     RoundPositions: gboolean); cdecl;
+  TPangoContextGetRoundGlyphPositions = function(
+    Context: PPangoContext): gboolean; cdecl;
   TPangoFontMetricsGetHeight = function(Metrics: PPangoFontMetrics): Integer;
     cdecl;
+  TPangoContextGetFontMap = function(Context: PPangoContext): Pointer; cdecl;
+  TPangoShapeWithFlags = procedure(ItemText: PAnsiChar; ItemLength: LongInt;
+    ParagraphText: PAnsiChar; ParagraphLength: LongInt; Analysis: Pointer;
+    Glyphs: PPangoGlyphString; Flags: LongInt); cdecl;
+
+  // The structures of a line of a Pango layout as Pango has them now (the
+  // FPC bindings have older ones)
+  TPixiePangoAnalysis = record
+    ShapeEngine, LangEngine, Font: Pointer;
+    Level, Gravity, Flags, Script: Byte;
+    Language, ExtraAttrs: Pointer;
+  end;
+  PPixiePangoItem = ^TPixiePangoItem;
+  TPixiePangoItem = record
+    Offset, Length, NumChars: LongInt;
+    Analysis: TPixiePangoAnalysis;
+  end;
+  PPixiePangoGlyphItem = ^TPixiePangoGlyphItem;
+  TPixiePangoGlyphItem = record
+    Item: PPixiePangoItem;
+    Glyphs: PPangoGlyphString;
+  end;
+  PPixiePangoLayoutLine = ^TPixiePangoLayoutLine;
+  TPixiePangoLayoutLine = record
+    Layout: Pointer;
+    StartIndex, Length: LongInt;
+    Runs: PGSList;
+  end;
 
 var
   GPangoLoaded: Boolean;
   GPangoLib: TLibHandle;
   GPangoContextSetRoundGlyphPositions: TPangoContextSetRoundGlyphPositions;
+  GPangoContextGetRoundGlyphPositions: TPangoContextGetRoundGlyphPositions;
   GPangoFontMetricsGetHeight: TPangoFontMetricsGetHeight;
+  GPangoShapeWithFlags: TPangoShapeWithFlags;
+  GPangoContextGetFontMap: TPangoContextGetFontMap;
 
 procedure LoadPango;
 begin
@@ -293,6 +334,12 @@ begin
     'pango_context_set_round_glyph_positions');
   @GPangoFontMetricsGetHeight := GetProcedureAddress(GPangoLib,
     'pango_font_metrics_get_height');
+  @GPangoContextGetRoundGlyphPositions := GetProcedureAddress(GPangoLib,
+    'pango_context_get_round_glyph_positions');
+  @GPangoShapeWithFlags := GetProcedureAddress(GPangoLib,
+    'pango_shape_with_flags');
+  @GPangoContextGetFontMap := GetProcedureAddress(GPangoLib,
+    'pango_context_get_font_map');
 end;
 
 function MemFontDir: string;
@@ -355,6 +402,7 @@ destructor TPixieCairoFont.Destroy;
 begin
   if FontDesc <> nil then
     pango_font_description_free(FontDesc);
+  Families.Free;
   inherited;
 end;
 
@@ -1137,6 +1185,8 @@ var
   PMetrics: PPangoFontMetrics;
   PangoAscent, PangoDescent, PangoHeight: Integer;
   ResolvedFamily: string;
+  Names: TPixieStringArray;
+  ColorLevel: Integer;
 begin
   Result := 0;
 
@@ -1149,6 +1199,20 @@ begin
   GCheckFontContext := FPersistentContext;
   ResolvedFamily := PixieResolveFontFamily(Descr.Family, CheckCairoFont);
   pango_font_description_set_family(PFontDesc, PAnsiChar(ResolvedFamily));
+  // The other families of the list, for the characters this one has not,
+  // and the families of runs of emoji presentation
+  Names := PixieResolveFontFamilies(Descr.Family, CheckCairoFont);
+  if (Length(Names) > 0) and PixieFontconfigAvailable then
+  begin
+    Names[0] := ResolvedFamily;
+    // Cairo draws the layers of COLR glyphs, of version 1 since 1.18
+    if cairo_version >= 11800 then
+      ColorLevel := 1
+    else
+      ColorLevel := 0;
+    Info.Families := TPixieFcFamilies.Create(nil, Names, Descr.Weight,
+      Descr.Style = fstItalic, ColorLevel);
+  end;
 
   // Set size (Descr.Size is in pixels; use absolute size which is device units)
   pango_font_description_set_absolute_size(PFontDesc,
@@ -1293,8 +1357,7 @@ begin
 
   Layout := pango_layout_new(FPangoContext);
   try
-    pango_layout_set_font_description(Layout, Info.FontDesc);
-    pango_layout_set_text(Layout, PAnsiChar(Text), -1);
+    SetLayoutText(Layout, Info, Text);
     pango_layout_set_width(Layout, -1); // no wrap
     pango_layout_get_size(Layout, @PW, @PH);
     Result := PW / PANGO_SCALE;
@@ -1313,6 +1376,100 @@ begin
     Result := pango_cairo_create_layout(FCairo);
 end;
 
+// The font and the text of a layout, with the family of each run of the
+// text that a later family of the CSS list draws
+procedure TPixieCairoCanvas.SetLayoutText(Layout: PPangoLayout;
+  Info: TPixieCairoFont; const Text: string);
+var
+  Runs: TPixieFamilyRuns;
+  Attrs: PPangoAttrList;
+  Attr: PPangoAttribute;
+  I: Integer;
+begin
+  pango_layout_set_font_description(Layout, Info.FontDesc);
+  pango_layout_set_text(Layout, PAnsiChar(Text), -1);
+  pango_layout_set_width(Layout, -1); // no wrap
+  if Info.Families = nil then Exit;
+  Runs := Info.Families.Runs(Text);
+  if Runs = nil then Exit;
+  Attrs := pango_attr_list_new;
+  for I := 0 to High(Runs) do
+  begin
+    Attr := pango_attr_family_new(
+      PAnsiChar(Info.Families.Names[Runs[I].Family]));
+    Attr^.start_index := Runs[I].Start;
+    Attr^.end_index := Runs[I].Start + Runs[I].Len;
+    pango_attr_list_insert(Attrs, Attr);
+  end;
+  pango_layout_set_attributes(Layout, Attrs);
+  pango_attr_list_unref(Attrs);
+  SetEmojiFonts(Layout, Info, Text, Runs);
+end;
+
+// Pango draws the runs of emoji presentation in the font of the generic
+// family "emoji" whatever the family of the text, and those of text
+// presentation in no colour font: the runs of the line of such characters
+// that a family of the list draws get the font of that family, and the
+// glyphs of that font (a Pango layout lets the glyphs of its lines be
+// changed). Its size and the size of its line follow.
+procedure TPixieCairoCanvas.SetEmojiFonts(Layout: PPangoLayout;
+  Info: TPixieCairoFont; const Text: string; const Runs: TPixieFamilyRuns);
+const
+  PANGO_SHAPE_ROUND_POSITIONS = 1;
+var
+  Line: PPixiePangoLayoutLine;
+  L: PGSList;
+  Run: PPixiePangoGlyphItem;
+  Item: PPixiePangoItem;
+  Ctx: PPangoContext;
+  Desc: PPangoFontDescription;
+  Font: Pointer;
+  I, Flags: Integer;
+begin
+  LoadPango;
+  if not Assigned(GPangoShapeWithFlags) or
+     not Assigned(GPangoContextGetFontMap) then
+    Exit;
+  I := 0;
+  while (I <= High(Runs)) and not Runs[I].SetFont do
+    Inc(I);
+  if I > High(Runs) then Exit;
+  Line := PPixiePangoLayoutLine(pango_layout_get_line(Layout, 0));
+  if Line = nil then Exit;
+  Ctx := pango_layout_get_context(Layout);
+  Flags := 0;
+  if Assigned(GPangoContextGetRoundGlyphPositions) and
+     GPangoContextGetRoundGlyphPositions(Ctx) then
+    Flags := PANGO_SHAPE_ROUND_POSITIONS;
+  L := Line^.Runs;
+  while L <> nil do
+  begin
+    Run := PPixiePangoGlyphItem(L^.data);
+    L := L^.next;
+    if (Run = nil) or (Run^.Item = nil) then Continue;
+    Item := Run^.Item;
+    for I := 0 to High(Runs) do
+      if Runs[I].SetFont and (Item^.Offset >= Runs[I].Start) and
+         (Item^.Offset + Item^.Length <= Runs[I].Start + Runs[I].Len) then
+      begin
+        Desc := pango_font_description_copy(Info.FontDesc);
+        pango_font_description_set_family(Desc,
+          PAnsiChar(Info.Families.Names[Runs[I].Family]));
+        Font := pango_font_map_load_font(GPangoContextGetFontMap(Ctx), Ctx,
+          Desc);
+        pango_font_description_free(Desc);
+        if Font = nil then Break;
+        if Item^.Analysis.Font <> nil then
+          g_object_unref(Item^.Analysis.Font);
+        Item^.Analysis.Font := Font;
+        GPangoShapeWithFlags(PAnsiChar(Text) + Item^.Offset, Item^.Length,
+          PAnsiChar(Text), Length(Text), @Item^.Analysis, Run^.Glyphs,
+          Flags);
+        Break;
+      end;
+  end;
+end;
+
 procedure TPixieCairoCanvas.DrawText(const Text: string;
   Handle: TPixieFontHandle; Color: TPixieWebColor;
   X, Y, W, H: Single);
@@ -1326,8 +1483,7 @@ begin
 
   Layout := NewDrawLayout;
   try
-    pango_layout_set_font_description(Layout, Info.FontDesc);
-    pango_layout_set_text(Layout, PAnsiChar(Text), -1);
+    SetLayoutText(Layout, Info, Text);
     pango_layout_set_width(Layout, -1);
 
     // Text decoration is drawn at the element level (TPixieHtmlTag.DrawBackground)
@@ -1353,8 +1509,7 @@ begin
 
   Layout := NewDrawLayout;
   try
-    pango_layout_set_font_description(Layout, Info.FontDesc);
-    pango_layout_set_text(Layout, PAnsiChar(Text), -1);
+    SetLayoutText(Layout, Info, Text);
     pango_layout_set_width(Layout, -1);
 
     // Position at baseline

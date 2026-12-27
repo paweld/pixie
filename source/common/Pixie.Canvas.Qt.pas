@@ -32,6 +32,15 @@ type
     EmojiMetrics: QFontMetricsH;
     PixelSize, QtWeight: Integer;
     Italic: Boolean;
+    {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+    // The families of its CSS font-family list (nil: none): runs of the
+    // text the first family has not are drawn in a later family of the
+    // list that has them (PixieFamilyRuns), each with its font, made when
+    // it is first needed
+    Families: TPixieFcFamilies;
+    {$ENDIF}
+    ListHandles: array of QFontH;
+    ListMetrics: array of QFontMetricsH;
     destructor Destroy; override;
   end;
 
@@ -259,7 +268,18 @@ end;
 // ---------------------------------------------------------------------------
 
 destructor TPixieQtFont.Destroy;
+var
+  I: Integer;
 begin
+  for I := 0 to High(ListMetrics) do
+    if ListMetrics[I] <> nil then
+      QFontMetrics_Destroy(ListMetrics[I]);
+  for I := 0 to High(ListHandles) do
+    if ListHandles[I] <> nil then
+      QFont_Destroy(ListHandles[I]);
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  Families.Free;
+  {$ENDIF}
   if EmojiMetrics <> nil then
     QFontMetrics_Destroy(EmojiMetrics);
   if EmojiHandle <> nil then
@@ -1089,6 +1109,30 @@ end;
 // Font management
 // ---------------------------------------------------------------------------
 
+// The layers of colour glyphs (COLR) Qt draws in colour: Qt5 none (the
+// outlines of the glyphs), Qt6 versions 0 and 1 since Qt 6.9
+function QtColorLevel: Integer;
+{$IFDEF LCLqt6}
+var
+  S: string;
+  Major, Minor, P: Integer;
+{$ENDIF}
+begin
+  Result := -1;
+  {$IFDEF LCLqt6}
+  S := string(QtVersion);
+  P := Pos('.', S);
+  Major := StrToIntDef(Copy(S, 1, P - 1), 6);
+  Delete(S, 1, P);
+  P := Pos('.', S);
+  if P = 0 then
+    P := Length(S) + 1;
+  Minor := StrToIntDef(Copy(S, 1, P - 1), 0);
+  if (Major > 6) or ((Major = 6) and (Minor >= 9)) then
+    Result := 1;
+  {$ENDIF}
+end;
+
 function TPixieQtCanvas.CreateFont(
   const Descr: TPixieFontDescription;
   out Metrics: TPixieFontMetrics): TPixieFontHandle;
@@ -1098,6 +1142,9 @@ var
   FM: QFontMetricsH;
   WFamily: WideString;
   ResolvedFamily: string;
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  Names: TPixieStringArray;
+  {$ENDIF}
 begin
   Result := 0;
 
@@ -1107,6 +1154,19 @@ begin
   // Resolve CSS font-family list
   ResolvedFamily := PixieResolveFontFamily(Descr.Family, CheckQtFont);
   WFamily := UTF8Decode(ResolvedFamily);
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  // The families of the list as fontconfig has them (Qt adds the fonts of
+  // @font-face to the configuration of fontconfig as application fonts)
+  Names := PixieResolveFontFamilies(Descr.Family, CheckQtFont);
+  if (Length(Names) > 0) and PixieFontconfigAvailable then
+  begin
+    Names[0] := ResolvedFamily;
+    Info.Families := TPixieFcFamilies.Create(nil, Names, Descr.Weight,
+      Descr.Style = fstItalic, QtColorLevel);
+    SetLength(Info.ListHandles, Info.Families.Count);
+    SetLength(Info.ListMetrics, Info.Families.Count);
+  end;
+  {$ENDIF}
 
   FontH := QFont_Create(@WFamily);
 
@@ -1162,6 +1222,21 @@ begin
 end;
 
 {$IF DEFINED(LCLqt5) OR DEFINED(LCLqt6)}
+{$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+// With fontconfig the font is written to a temporary file, which Qt adds
+// to the configuration as an application font: its tables can then be
+// read (TPixieFcFamilies), as of the fonts of the Cairo canvas
+var
+  GQtFontFiles: TStringList; // file names, Objects = QFontDatabase id + 1
+  GQtFontNext: Integer;
+
+function QtFontDir: string;
+begin
+  Result := IncludeTrailingPathDelimiter(GetTempDir(False)) +
+    'pixie-qtfonts-' + IntToStr(GetProcessID) + PathDelim;
+end;
+{$ENDIF}
+
 // @font-face fonts are registered as application fonts; Handle is the
 // QFontDatabase font id + 1, so that 0 stays invalid
 function TPixieQtCanvas.InstallFontFromMemory(Data: Pointer; Size: Integer;
@@ -1169,25 +1244,83 @@ function TPixieQtCanvas.InstallFontFromMemory(Data: Pointer; Size: Integer;
 var
   Bytes: QByteArrayH;
   Id: Integer;
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  FileName: string;
+  W: WideString;
+  Stream: TFileStream;
+  {$ENDIF}
 begin
   Result := False;
   Handle := 0;
   if (Data = nil) or (Size <= 0) then Exit;
-  Bytes := QByteArray_Create(PAnsiChar(Data), Size);
-  try
-    Id := QFontDatabase_addApplicationFontFromData(Bytes);
-  finally
-    QByteArray_Destroy(Bytes);
+  Id := -1;
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  FileName := '';
+  if ForceDirectories(QtFontDir) then
+  begin
+    Inc(GQtFontNext);
+    FileName := QtFontDir + 'font' + IntToStr(GQtFontNext) + '.ttf';
+    try
+      Stream := TFileStream.Create(FileName, fmCreate);
+      try
+        Stream.WriteBuffer(Data^, Size);
+      finally
+        Stream.Free;
+      end;
+      W := UTF8Decode(FileName);
+      Id := QFontDatabase_addApplicationFont(@W);
+    except
+      Id := -1;
+    end;
+    if Id < 0 then
+    begin
+      DeleteFile(FileName);
+      FileName := '';
+    end;
+  end;
+  if Id < 0 then
+  {$ENDIF}
+  begin
+    Bytes := QByteArray_Create(PAnsiChar(Data), Size);
+    try
+      Id := QFontDatabase_addApplicationFontFromData(Bytes);
+    finally
+      QByteArray_Destroy(Bytes);
+    end;
   end;
   if Id < 0 then Exit;
   Handle := PtrUInt(Id) + 1;
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  if FileName <> '' then
+  begin
+    if GQtFontFiles = nil then
+      GQtFontFiles := TStringList.Create;
+    GQtFontFiles.AddObject(FileName, TObject(Handle));
+  end;
+  {$ENDIF}
   Result := True;
 end;
 
 procedure TPixieQtCanvas.UninstallFont(Handle: PtrUInt);
+{$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+var
+  I: Integer;
+{$ENDIF}
 begin
-  if Handle <> 0 then
-    QFontDatabase_removeApplicationFont(Integer(Handle - 1));
+  if Handle = 0 then Exit;
+  QFontDatabase_removeApplicationFont(Integer(Handle - 1));
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  if GQtFontFiles = nil then Exit;
+  I := GQtFontFiles.IndexOfObject(TObject(Handle));
+  if I < 0 then Exit;
+  DeleteFile(GQtFontFiles[I]);
+  GQtFontFiles.Delete(I);
+  if GQtFontFiles.Count = 0 then
+  begin
+    RemoveDir(QtFontDir);
+    FreeAndNil(GQtFontFiles);
+  end;
+  {$ENDIF}
 end;
 {$ENDIF}
 
@@ -1308,6 +1441,42 @@ begin
   Result := Info.EmojiMetrics;
 end;
 
+// The font of family Index of the list of a font (0: the font itself)
+procedure QtListFont(Info: TPixieQtFont; Index: Integer; out Font: QFontH;
+  out Metrics: QFontMetricsH);
+var
+  W: WideString;
+begin
+  if Index <= 0 then
+  begin
+    Font := Info.Handle;
+    Metrics := Info.MetricsHandle;
+    Exit;
+  end;
+  // A family of the font fallback is added to the list when needed
+  if Index >= Length(Info.ListHandles) then
+  begin
+    SetLength(Info.ListHandles, Index + 1);
+    SetLength(Info.ListMetrics, Index + 1);
+  end;
+  if Info.ListHandles[Index] = nil then
+  begin
+    {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+    // By the name Qt knows the font of the family by
+    W := UTF8Decode(Info.Families.FontFamily(Index));
+    {$ENDIF}
+    Info.ListHandles[Index] := QFont_Create(@W);
+    QFont_setPixelSize(Info.ListHandles[Index], Info.PixelSize);
+    QFont_setWeight(Info.ListHandles[Index], Info.QtWeight);
+    QFont_setItalic(Info.ListHandles[Index], Info.Italic);
+    if QFont_capitalization(Info.Handle) = QFontSmallCaps then
+      QFont_setCapitalization(Info.ListHandles[Index], QFontSmallCaps);
+    Info.ListMetrics[Index] := QFontMetrics_Create(Info.ListHandles[Index]);
+  end;
+  Font := Info.ListHandles[Index];
+  Metrics := Info.ListMetrics[Index];
+end;
+
 // The text of a run of emoji presentation as Qt is given it: without
 // U+FE0F, which the emoji font need not have (Noto Color Emoji has not):
 // Qt would take it from another font and so break the sequence (a keycap,
@@ -1334,13 +1503,191 @@ begin
   end;
 end;
 
+type
+  // A piece of a text drawn with one font: its text as Qt is given it
+  TPixieQtSegment = record
+    Text: WideString;
+    Font: QFontH;
+    Metrics: QFontMetricsH;
+    Own: Boolean;  // in the font of a family of the list (QtSegments)
+  end;
+  TPixieQtSegments = array of TPixieQtSegment;
+
+{$IFDEF LCLqt6}
+const
+  QTextOptionDisableEmojiParsing = $40;
+
+// From Qt 6.9 Qt draws emoji sequences in its emoji fonts whatever the
+// font of the text has (a font without colour glyphs is passed over): a
+// piece in the font of a family of the list is laid out without that
+function QtOwnOption: QTextOptionH;
+begin
+  Result := QTextOption_Create();
+  QTextOption_setFlags(Result, QTextOptionDisableEmojiParsing);
+end;
+{$ENDIF}
+
+// The advance of a piece of text, as QFontMetrics gives it
+function QtSegmentWidth(const Seg: TPixieQtSegment): Integer;
+{$IFDEF LCLqt6}
+var
+  Opt: QTextOptionH;
+  L: QTextLayoutH;
+  Line: QTextLineH;
+{$ENDIF}
+begin
+  {$IFDEF LCLqt6}
+  if Seg.Own then
+  begin
+    Opt := QtOwnOption;
+    L := QTextLayout_Create(@Seg.Text, Seg.Font, nil);
+    try
+      QTextLayout_setTextOption(L, Opt);
+      QTextLayout_beginLayout(L);
+      Line := QTextLine_Create();
+      try
+        QTextLayout_createLine(L, Line);
+        QTextLine_setLineWidth(Line, 100000);
+        QTextLayout_endLayout(L);
+        Result := Round(QTextLine_horizontalAdvance(Line));
+      finally
+        QTextLine_Destroy(Line);
+      end;
+    finally
+      QTextLayout_Destroy(L);
+      QTextOption_Destroy(Opt);
+    end;
+    Exit;
+  end;
+  {$ENDIF}
+  Result := QFontMetrics_width(Seg.Metrics, @Seg.Text);
+end;
+
+// Draws a piece of text with its baseline at Pt
+procedure QtSegmentDraw(Painter: QPainterH; const Pt: TQtPointF;
+  const Seg: TPixieQtSegment);
+{$IFDEF LCLqt6}
+var
+  Opt: QTextOptionH;
+  R: QRectFH;
+{$ENDIF}
+begin
+  QPainter_setFont(Painter, Seg.Font);
+  {$IFDEF LCLqt6}
+  if Seg.Own then
+  begin
+    Opt := QtOwnOption;
+    R := QRectF_Create(Pt.x, Pt.y - QFontMetrics_ascent(Seg.Metrics),
+      100000, 100000);
+    try
+      QPainter_drawText(Painter, R, @Seg.Text, Opt);
+    finally
+      QRectF_Destroy(R);
+      QTextOption_Destroy(Opt);
+    end;
+    Exit;
+  end;
+  {$ENDIF}
+  QPainter_drawText(Painter, PQtPointF(@Pt), @Seg.Text);
+end;
+
+// The pieces of a text (UTF-8, bytes From..To-1) the font draws, not in a
+// run of a family of the list: the runs of emoji presentation in the emoji
+// font (QtEmojiRuns), else all in the font
+procedure QtAddPlain(Info: TPixieQtFont; const Text: string;
+  From, To_: Integer; var Segs: TPixieQtSegments; var N: Integer);
+var
+  J: Integer;
+  Emoji: Boolean;
+  S: string;
+
+  procedure Add(const W: WideString; F: QFontH; M: QFontMetricsH);
+  begin
+    if W = '' then Exit;
+    if N >= Length(Segs) then
+      SetLength(Segs, N * 2 + 4);
+    Segs[N].Text := W;
+    Segs[N].Font := F;
+    Segs[N].Metrics := M;
+    Segs[N].Own := False;
+    Inc(N);
+  end;
+
+begin
+  if From >= To_ then Exit;
+  S := Copy(Text, From, To_ - From);
+  if not (QtEmojiRuns and HasEmojiPresentation(S)) then
+  begin
+    Add(UTF8Decode(S), Info.Handle, Info.MetricsHandle);
+    Exit;
+  end;
+  From := 1;
+  while From <= Length(S) do
+  begin
+    J := QtEmojiRunEnd(S, From, Emoji);
+    if Emoji then
+    begin
+      QtEmojiMetrics(Info);
+      Add(QtEmojiText(Copy(S, From, J - From)), Info.EmojiHandle,
+        Info.EmojiMetrics);
+    end
+    else
+      Add(UTF8Decode(Copy(S, From, J - From)), Info.Handle,
+        Info.MetricsHandle);
+    From := J;
+  end;
+end;
+
+// The pieces of a text, each with its font; nil: the whole text in the
+// font of the text
+function QtSegments(Info: TPixieQtFont;
+  const Text: string): TPixieQtSegments;
+var
+  Runs: TPixieFamilyRuns;
+  I, N, P: Integer;
+  S: string;
+begin
+  Result := nil;
+  Runs := nil;
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  if Info.Families <> nil then
+    Runs := Info.Families.Runs(Text);
+  {$ENDIF}
+  if (Runs = nil) and not (QtEmojiRuns and HasEmojiPresentation(Text)) then
+    Exit;
+  N := 0;
+  P := 1;
+  for I := 0 to High(Runs) do
+  begin
+    QtAddPlain(Info, Text, P, Runs[I].Start + 1, Result, N);
+    if N >= Length(Result) then
+      SetLength(Result, N * 2 + 4);
+    S := Copy(Text, Runs[I].Start + 1, Runs[I].Len);
+    // Without the selectors: the family is chosen (Qt would choose the
+    // font again by them)
+    if Runs[I].Emoji then
+      Result[N].Text := QtEmojiText(S)
+    else if Runs[I].SetFont then
+      Result[N].Text := UTF8Decode(StringReplace(S, #$EF#$B8#$8E, '',
+        [rfReplaceAll]))
+    else
+      Result[N].Text := UTF8Decode(S);
+    QtListFont(Info, Runs[I].Family, Result[N].Font, Result[N].Metrics);
+    Result[N].Own := True;
+    Inc(N);
+    P := Runs[I].Start + Runs[I].Len + 1;
+  end;
+  QtAddPlain(Info, Text, P, Length(Text) + 1, Result, N);
+  SetLength(Result, N);
+end;
+
 function TPixieQtCanvas.DoMeasureText(const Text: string;
   Handle: TPixieFontHandle): TPixiePixel;
 var
   Info: TPixieQtFont;
   WStr: WideString;
-  I, J: Integer;
-  Emoji: Boolean;
+  Segs: TPixieQtSegments;
+  I: Integer;
 begin
   Result := 0;
   if Handle = 0 then Exit;
@@ -1351,25 +1698,12 @@ begin
     Exit;
   end;
 
-  if QtEmojiRuns and HasEmojiPresentation(Text) then
+  // Each piece with its font
+  Segs := QtSegments(Info, Text);
+  if Segs <> nil then
   begin
-    // Each run with its font
-    I := 1;
-    while I <= Length(Text) do
-    begin
-      J := QtEmojiRunEnd(Text, I, Emoji);
-      if Emoji then
-      begin
-        WStr := QtEmojiText(Copy(Text, I, J - I));
-        Result := Result + QFontMetrics_width(QtEmojiMetrics(Info), @WStr);
-      end
-      else
-      begin
-        WStr := UTF8Decode(Copy(Text, I, J - I));
-        Result := Result + QFontMetrics_width(Info.MetricsHandle, @WStr);
-      end;
-      I := J;
-    end;
+    for I := 0 to High(Segs) do
+      Result := Result + QtSegmentWidth(Segs[I]);
     Exit;
   end;
 
@@ -1385,8 +1719,8 @@ var
   QC: TQColor;
   WStr: WideString;
   Pt: TQtPointF;
-  I, J: Integer;
-  Emoji: Boolean;
+  Segs: TPixieQtSegments;
+  I: Integer;
 begin
   if (Handle = 0) or (FPainter = nil) then Exit;
   Info := TPixieQtFont(Handle);
@@ -1401,30 +1735,15 @@ begin
   // QPainter_drawText uses baseline position; Y is box top, so add ascent
   Pt.x := X;
   Pt.y := Y + Info.Metrics.Ascent;
-  if QtEmojiRuns and HasEmojiPresentation(Text) then
+  Segs := QtSegments(Info, Text);
+  if Segs <> nil then
   begin
-    // Each run with its font, on the baseline of the text, one after the
+    // Each piece with its font, on the baseline of the text, one after the
     // other by their advances (as DoMeasureText)
-    I := 1;
-    while I <= Length(Text) do
+    for I := 0 to High(Segs) do
     begin
-      J := QtEmojiRunEnd(Text, I, Emoji);
-      if Emoji then
-      begin
-        WStr := QtEmojiText(Copy(Text, I, J - I));
-        QtEmojiMetrics(Info);
-        QPainter_setFont(FPainter, Info.EmojiHandle);
-        QPainter_drawText(FPainter, PQtPointF(@Pt), @WStr);
-        Pt.x := Pt.x + QFontMetrics_width(Info.EmojiMetrics, @WStr);
-      end
-      else
-      begin
-        WStr := UTF8Decode(Copy(Text, I, J - I));
-        QPainter_setFont(FPainter, Info.Handle);
-        QPainter_drawText(FPainter, PQtPointF(@Pt), @WStr);
-        Pt.x := Pt.x + QFontMetrics_width(Info.MetricsHandle, @WStr);
-      end;
-      I := J;
+      QtSegmentDraw(FPainter, Pt, Segs[I]);
+      Pt.x := Pt.x + QtSegmentWidth(Segs[I]);
     end;
     Exit;
   end;
@@ -1441,6 +1760,9 @@ var
   WStr: WideString;
   Path: QPainterPathH;
   Pen: QPenH;
+  Segs: TPixieQtSegments;
+  I: Integer;
+  PX: Double;
 begin
   if (Handle = 0) or (FPainter = nil) or (Width <= 0) then Exit;
   Info := TPixieQtFont(Handle);
@@ -1452,7 +1774,20 @@ begin
   // Create path from text outline
   Path := QPainterPath_Create;
   try
-    QPainterPath_addText(Path, X, BaselineY, Info.Handle, @WStr);
+    Segs := QtSegments(Info, Text);
+    if Segs = nil then
+      QPainterPath_addText(Path, X, BaselineY, Info.Handle, @WStr)
+    else
+    begin
+      // Each piece with its font (as DrawText)
+      PX := X;
+      for I := 0 to High(Segs) do
+      begin
+        QPainterPath_addText(Path, PX, BaselineY, Segs[I].Font,
+          @Segs[I].Text);
+        PX := PX + QtSegmentWidth(Segs[I]);
+      end;
+    end;
     // Stroke the text outline
     MakeColor(Color, QC);
     Pen := QPen_Create(@QC);

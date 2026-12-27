@@ -38,6 +38,7 @@ function PixieResolveFontFamily(const CssFamily: string;
 
 type
   TPixieStringArray = array of string;
+  TPixieUInt32Array = array of UInt32;
 
 // All the families of a CSS font-family list the platform has, in the
 // order of the list, each once (generic and legacy names mapped as by
@@ -78,6 +79,119 @@ function PixiePresentationRuns(
 function PixiePresentationFamily(Emoji: Boolean; Codepoint: UInt32;
   Count: Integer; Probe: TPixieFamilyProbe): Integer;
 
+// Font fallback through the CSS font-family list, as browsers do it: a
+// character the first family of the list has not is drawn in the first
+// later family that has it (a font of @font-face too), and only then in a
+// fallback font of the system. The text systems of Pango and Qt fall back
+// to the fonts of the system after the first family, and Pango draws text
+// of emoji presentation in the emoji font of the system whatever the
+// family, so the canvases set the family of these runs themselves.
+type
+  TPixieFamilyRun = record
+    Start, Len: Integer;  // bytes of the UTF-8 text, Start counted from 0
+    Family: Integer;      // index in the list
+    Emoji: Boolean;       // a run of emoji presentation
+    // A character of emoji or text presentation: the text system may take
+    // another font for it (Pango takes the emoji font for emoji and no
+    // colour font for text), so the canvas sets the font of the family
+    SetFont: Boolean;
+  end;
+  TPixieFamilyRuns = array of TPixieFamilyRun;
+
+  // Whether the font of family Index has the variation sequence of
+  // Codepoint and Selector (a cmap subtable of format 14)
+  TPixieVariationProbe = function(Index: Integer;
+    Codepoint, Selector: UInt32): Boolean of object;
+  // The family of the font fallback of the system for a character no
+  // family of the list draws (Color: of emoji presentation, else of text
+  // presentation or none), -1 that of the text system
+  TPixieFallbackProbe = function(Codepoint: UInt32;
+    Color: Boolean): Integer of object;
+
+// The runs of a UTF-8 text that a family of the list draws, other than
+// the font of the first family would (Count: the number of families of the
+// list, Probe: as for PixiePresentationFamily, index 0 is the first
+// family). As browsers choose: a character of emoji or text presentation
+// is drawn in the first family that has it; with U+FE0F the font must have
+// colour glyphs, with U+FE0E it must have none, unless it has the
+// variation sequence (Variation). With U+FE0F and no such family it is
+// drawn in family EmojiFamily (the emoji fonts of the system, -1 none).
+// Another character the first family has not is drawn in the first later
+// family that has it. A character no family has is drawn in the family of
+// Fallback. Characters the first family draws as the text system would,
+// or no family has, are in no run; combining marks, joiners and selectors
+// stay with the character before them.
+function PixieFamilyRuns(const Text: string; Count: Integer;
+  Probe: TPixieFamilyProbe; Variation: TPixieVariationProbe = nil;
+  EmojiFamily: Integer = -1;
+  Fallback: TPixieFallbackProbe = nil): TPixieFamilyRuns;
+
+{$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+type
+  // The families of a CSS list as fontconfig has them (Linux: the fonts of
+  // the system and the fonts of @font-face, which the canvases add to the
+  // configuration as application fonts): for each family the font
+  // fontconfig matches for it, with its characters and whether it has
+  // colour glyphs. A later family of the list is there only when that font
+  // is of the family itself or of a family fontconfig puts in its place
+  // with a strong binding (an alias such as Arial for Liberation Sans), as
+  // a browser takes only the families the system has; a family of
+  // @font-face is its font. A font has colour glyphs when it has a table
+  // of colour glyphs the canvas draws in colour: bitmaps (CBDT, sbix)
+  // always, layers (COLR) by ColorLevel. A character whose glyph is only
+  // layers the canvas does not draw (no outline of its own) is not in the
+  // font. After the families of the list come the emoji fonts of the
+  // system (EmojiFamily), for the characters with U+FE0F no family of the
+  // list draws in colour, then, when there are fonts of @font-face, the
+  // families of the font fallback of the system without them, as a
+  // browser falls back (else the text system could take them).
+  TPixieFcFamilies = class
+  private
+    FConfig: Pointer;
+    FNames: TPixieStringArray;
+    FWeight: Integer;
+    FItalic: Boolean;
+    FColorLevel: Integer;
+    FState: array of Integer;   // 0: not looked up, 1: there, -1: not
+    FCharSets: array of Pointer;
+    FColor: array of Boolean;
+    FFontFamilies: TPixieStringArray;
+    FFiles: TPixieStringArray;
+    FFaces: array of Integer;
+    FBlank: array of TPixieUInt32Array;  // sorted, see above
+    FVarState: array of Boolean;
+    FVars: array of TPixieUInt32Array;   // selector, first, last
+    FEmoji: Integer;
+    FAppFiles: TPixieStringArray;
+    FFallbacks: Pointer;  // the fonts of the system, sorted (FcFontSort)
+    FFallbackDone: Boolean;
+    procedure Lookup(Index: Integer);
+    function AddFamily(Pattern: Pointer): Integer;
+  public
+    // Config: the fontconfig configuration (nil: the current one);
+    // ColorLevel: the layers of colour glyphs (COLR) the canvas draws in
+    // colour: -1 none, 0 version 0, 1 versions 0 and 1
+    constructor Create(Config: Pointer; const Names: TPixieStringArray;
+      Weight: Integer; Italic: Boolean; ColorLevel: Integer);
+    destructor Destroy; override;
+    function Probe(Index: Integer; Codepoint: UInt32;
+      out Color: Boolean): Boolean;
+    function Variation(Index: Integer; Codepoint, Selector: UInt32): Boolean;
+    function Fallback(Codepoint: UInt32; Color: Boolean): Integer;
+    function Runs(const Text: string): TPixieFamilyRuns;
+    property EmojiFamily: Integer read FEmoji;
+    function Count: Integer;
+    // The first family name of the font of family Index, as fontconfig has
+    // it: the name Qt's font database knows the font by (a font of several
+    // family names is there by the first one); Names[Index] if not known
+    function FontFamily(Index: Integer): string;
+    property Names: TPixieStringArray read FNames;
+  end;
+
+// False where fontconfig cannot be loaded
+function PixieFontconfigAvailable: Boolean;
+{$ENDIF}
+
 // A font whose glyphs are only colour bitmaps (CBDT, sbix), with no glyf
 // or CFF outlines, given empty outlines (glyf, loca) and a cmap subtable
 // of format 4: DirectWrite and GDI take such a font only with all three
@@ -96,6 +210,11 @@ const
   PixieSmallCapsScale = 0.8;
 
 implementation
+
+{$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+uses
+  Classes, dynlibs;
+{$ENDIF}
 
 function MapGenericFamily(const Name: string): string;
 var
@@ -486,6 +605,1101 @@ begin
     if Probe(I, Codepoint, Color) and (Color = Emoji) then
       Exit(I);
 end;
+
+// A character that belongs to the character before it: combining marks,
+// joiners, variation selectors, tags
+function FamilyRunAttached(C: UInt32): Boolean;
+begin
+  Result := ((C >= $0300) and (C <= $036F)) or
+    ((C >= $1AB0) and (C <= $1AFF)) or ((C >= $1DC0) and (C <= $1DFF)) or
+    ((C >= $20D0) and (C <= $20FF)) or ((C >= $FE20) and (C <= $FE2F)) or
+    ((C >= $FE00) and (C <= $FE0F)) or (C = $200C) or (C = $200D) or
+    ((C >= $E0020) and (C <= $E007F)) or ((C >= $E0100) and (C <= $E01EF));
+end;
+
+function PixieFamilyRuns(const Text: string; Count: Integer;
+  Probe: TPixieFamilyProbe; Variation: TPixieVariationProbe;
+  EmojiFamily: Integer; Fallback: TPixieFallbackProbe): TPixieFamilyRuns;
+var
+  W: UnicodeString;
+  Map: array of Integer;  // UTF-16 index (from 0) -> byte offset
+  Pres: TPixiePresentationRuns;
+  N, I, B, L, P, Prev, F, CLen: Integer;
+  C, Sel: UInt32;
+  Color: Boolean;
+
+  procedure Add(S16, E16, Family: Integer; Emoji, SetFont: Boolean);
+  var
+    S, E: Integer;
+  begin
+    if Family < 0 then Exit;
+    S := Map[S16];
+    E := Map[E16];
+    if E <= S then Exit;
+    if (N > 0) and (Result[N - 1].Family = Family) and
+       (Result[N - 1].Emoji = Emoji) and
+       (Result[N - 1].SetFont = SetFont) and
+       (Result[N - 1].Start + Result[N - 1].Len = S) then
+      Inc(Result[N - 1].Len, E - S)
+    else
+    begin
+      if N >= Length(Result) then
+        SetLength(Result, N * 2 + 4);
+      Result[N].Start := S;
+      Result[N].Len := E - S;
+      Result[N].Family := Family;
+      Result[N].Emoji := Emoji;
+      Result[N].SetFont := SetFont;
+      Inc(N);
+    end;
+  end;
+
+  // The family of a character of emoji or text presentation (see above)
+  function PresentationFamily(const R: TPixiePresentationRun): Integer;
+  var
+    K, M: Integer;
+    D: UInt32;
+    Color0: Boolean;
+  begin
+    // The selector after the character (after the digit of a keycap)
+    K := R.Start + 1;
+    PresentationCharAt(W, K, M);
+    D := PresentationCharAt(W, K + M, M);
+    if (D = $FE0E) or (D = $FE0F) then
+      Sel := D
+    else
+      Sel := 0;
+    Result := -1;
+    for K := 0 to Count - 1 do
+      if Probe(K, R.Base, Color) and ((Sel = 0) or
+         ((Sel = $FE0F) = Color) or
+         (Assigned(Variation) and Variation(K, R.Base, Sel))) then
+      begin
+        Result := K;
+        Break;
+      end;
+    if (Result < 0) and (Sel = $FE0F) and (EmojiFamily >= 0) and
+       Probe(EmojiFamily, R.Base, Color) then
+      Result := EmojiFamily;
+    if (Result < 0) and Assigned(Fallback) then
+      Result := Fallback(R.Base, R.Emoji);
+    // The first family as the text system draws it: no run
+    if (Result = 0) and not R.Emoji and (Sel = 0) and
+       not (Probe(0, R.Base, Color0) and Color0) then
+      Result := -1;
+  end;
+
+begin
+  Result := nil;
+  N := 0;
+  if (Count < 1) or not Assigned(Probe) or (Text = '') then Exit;
+  // UTF-16 text with the byte offset of each unit (a byte that is no
+  // UTF-8 sequence is one U+FFFD)
+  SetLength(W, Length(Text));
+  SetLength(Map, Length(Text) + 1);
+  I := 0;
+  B := 1;
+  while B <= Length(Text) do
+  begin
+    C := Ord(Text[B]);
+    L := 1;
+    if (C >= $C2) and (C <= $DF) then L := 2
+    else if (C >= $E0) and (C <= $EF) then L := 3
+    else if (C >= $F0) and (C <= $F4) then L := 4
+    else if C >= $80 then C := $FFFD;
+    if L > 1 then
+    begin
+      if B + L - 1 > Length(Text) then
+      begin
+        L := 1;
+        C := $FFFD;
+      end
+      else
+      begin
+        case L of
+          2: C := C and $1F;
+          3: C := C and $0F;
+        else
+          C := C and $07;
+        end;
+        for P := 1 to L - 1 do
+          if Ord(Text[B + P]) and $C0 = $80 then
+            C := (C shl 6) or (Ord(Text[B + P]) and $3F)
+          else
+          begin
+            L := 1;
+            C := $FFFD;
+            Break;
+          end;
+      end;
+    end;
+    Map[I] := B - 1;
+    if C >= $10000 then
+    begin
+      W[I + 1] := WideChar($D800 + ((C - $10000) shr 10));
+      W[I + 2] := WideChar($DC00 + ((C - $10000) and $3FF));
+      Map[I + 1] := B - 1;
+      Inc(I, 2);
+    end
+    else
+    begin
+      W[I + 1] := WideChar(C);
+      Inc(I);
+    end;
+    Inc(B, L);
+  end;
+  SetLength(W, I);
+  Map[I] := Length(Text);
+
+  Pres := PixiePresentationRuns(W);
+  P := 0;
+  Prev := -1;
+  I := 0;
+  while I < Length(W) do
+  begin
+    if (P <= High(Pres)) and (Pres[P].Start = I) then
+    begin
+      F := PresentationFamily(Pres[P]);
+      Add(I, I + Pres[P].Len, F, Pres[P].Emoji, True);
+      Inc(I, Pres[P].Len);
+      Inc(P);
+      Prev := -1;
+      Continue;
+    end;
+    C := PresentationCharAt(W, I + 1, CLen);
+    if CLen < 1 then
+      CLen := 1;
+    if FamilyRunAttached(C) then
+      F := Prev
+    else
+    begin
+      F := -1;
+      if not Probe(0, C, Color) then
+      begin
+        for L := 1 to Count - 1 do
+          if Probe(L, C, Color) then
+          begin
+            F := L;
+            Break;
+          end;
+        if (F < 0) and Assigned(Fallback) and (C > $20) then
+          F := Fallback(C, False);
+      end;
+    end;
+    if F > 0 then
+      Add(I, I + CLen, F, False, False);
+    Prev := F;
+    Inc(I, CLen);
+  end;
+  SetLength(Result, N);
+end;
+
+{$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+// fontconfig, loaded at run time
+type
+  TPixieFcValue = record
+    Kind: LongInt;
+    U: record
+      case Integer of
+        0: (S: PAnsiChar);
+        1: (D: Double);
+    end;
+  end;
+
+var
+  GFcTried: Boolean;
+  GFcLib: TLibHandle;
+  FcPatternCreate: function: Pointer; cdecl;
+  FcPatternDestroy: procedure(P: Pointer); cdecl;
+  FcPatternAddString: function(P: Pointer; Obj, S: PAnsiChar): LongInt;
+    cdecl;
+  FcPatternAddInteger: function(P: Pointer; Obj: PAnsiChar;
+    I: LongInt): LongInt; cdecl;
+  FcPatternGetString: function(P: Pointer; Obj: PAnsiChar; N: LongInt;
+    out S: PAnsiChar): LongInt; cdecl;
+  FcPatternGetBool: function(P: Pointer; Obj: PAnsiChar; N: LongInt;
+    out B: LongInt): LongInt; cdecl;
+  FcPatternGetInteger: function(P: Pointer; Obj: PAnsiChar; N: LongInt;
+    out I: LongInt): LongInt; cdecl;
+  FcPatternGetCharSet: function(P: Pointer; Obj: PAnsiChar; N: LongInt;
+    out CS: Pointer): LongInt; cdecl;
+  FcPatternGetWithBinding: function(P: Pointer; Obj: PAnsiChar; N: LongInt;
+    out V: TPixieFcValue; out Binding: LongInt): LongInt; cdecl;
+  FcConfigSubstitute: function(Config, P: Pointer; Kind: LongInt): LongInt;
+    cdecl;
+  FcDefaultSubstitute: procedure(P: Pointer); cdecl;
+  FcFontMatch: function(Config, P: Pointer; out Res: LongInt): Pointer;
+    cdecl;
+  FcCharSetHasChar: function(CS: Pointer; C: UInt32): LongInt; cdecl;
+  FcCharSetCopy: function(CS: Pointer): Pointer; cdecl;
+  FcCharSetDestroy: procedure(CS: Pointer); cdecl;
+  FcWeightFromOpenType: function(W: LongInt): LongInt; cdecl;
+  FcConfigGetFonts: function(Config: Pointer; Kind: LongInt): Pointer;
+    cdecl;
+  FcFontSort: function(Config, P: Pointer; Trim: LongInt; Csp: Pointer;
+    out Res: LongInt): Pointer; cdecl;
+  FcFontSetDestroy: procedure(S: Pointer); cdecl;
+  FcPatternDuplicate: function(P: Pointer): Pointer; cdecl;
+
+type
+  TPixieFcFontSet = record
+    NFont, SFont: LongInt;
+    Fonts: PPointer;
+  end;
+  PPixieFcFontSet = ^TPixieFcFontSet;
+
+function PixieFontconfigAvailable: Boolean;
+
+  function Get(const Name: string): Pointer;
+  begin
+    Result := GetProcedureAddress(GFcLib, Name);
+  end;
+
+begin
+  if not GFcTried then
+  begin
+    GFcTried := True;
+    GFcLib := LoadLibrary('libfontconfig.so.1');
+    if GFcLib <> NilHandle then
+    begin
+      @FcPatternCreate := Get('FcPatternCreate');
+      @FcPatternDestroy := Get('FcPatternDestroy');
+      @FcPatternAddString := Get('FcPatternAddString');
+      @FcPatternAddInteger := Get('FcPatternAddInteger');
+      @FcPatternGetString := Get('FcPatternGetString');
+      @FcPatternGetBool := Get('FcPatternGetBool');
+      @FcPatternGetInteger := Get('FcPatternGetInteger');
+      @FcPatternGetCharSet := Get('FcPatternGetCharSet');
+      @FcPatternGetWithBinding := Get('FcPatternGetWithBinding');
+      @FcConfigSubstitute := Get('FcConfigSubstitute');
+      @FcDefaultSubstitute := Get('FcDefaultSubstitute');
+      @FcFontMatch := Get('FcFontMatch');
+      @FcCharSetHasChar := Get('FcCharSetHasChar');
+      @FcCharSetCopy := Get('FcCharSetCopy');
+      @FcCharSetDestroy := Get('FcCharSetDestroy');
+      @FcWeightFromOpenType := Get('FcWeightFromOpenType');
+      @FcConfigGetFonts := Get('FcConfigGetFonts');
+      @FcFontSort := Get('FcFontSort');
+      @FcFontSetDestroy := Get('FcFontSetDestroy');
+      @FcPatternDuplicate := Get('FcPatternDuplicate');
+    end;
+  end;
+  Result := Assigned(FcPatternCreate) and Assigned(FcPatternDestroy) and
+    Assigned(FcPatternAddString) and Assigned(FcPatternAddInteger) and
+    Assigned(FcPatternGetString) and Assigned(FcPatternGetBool) and
+    Assigned(FcPatternGetCharSet) and Assigned(FcConfigSubstitute) and
+    Assigned(FcDefaultSubstitute) and Assigned(FcFontMatch) and
+    Assigned(FcCharSetHasChar) and Assigned(FcCharSetCopy) and
+    Assigned(FcCharSetDestroy);
+end;
+
+constructor TPixieFcFamilies.Create(Config: Pointer;
+  const Names: TPixieStringArray; Weight: Integer; Italic: Boolean;
+  ColorLevel: Integer);
+begin
+  inherited Create;
+  FConfig := Config;
+  FColorLevel := ColorLevel;
+  FNames := Copy(Names);
+  SetLength(FNames, Length(FNames) + 1);
+  FNames[High(FNames)] := 'emoji';
+  FEmoji := High(FNames);
+  FWeight := Weight;
+  FItalic := Italic;
+  SetLength(FState, Length(FNames));
+  SetLength(FCharSets, Length(FNames));
+  SetLength(FColor, Length(FNames));
+  SetLength(FFontFamilies, Length(FNames));
+  SetLength(FFiles, Length(FNames));
+  SetLength(FFaces, Length(FNames));
+  SetLength(FBlank, Length(FNames));
+  SetLength(FVarState, Length(FNames));
+  SetLength(FVars, Length(FNames));
+end;
+
+destructor TPixieFcFamilies.Destroy;
+var
+  I: Integer;
+begin
+  for I := 0 to High(FCharSets) do
+    if FCharSets[I] <> nil then
+      FcCharSetDestroy(FCharSets[I]);
+  if FFallbacks <> nil then
+    FcFontSetDestroy(FFallbacks);
+  inherited;
+end;
+
+// Whether the face Index of a font file has colour glyphs drawn in colour
+// (ColorLevel as TPixieFcFamilies.Create)
+function FontFileHasColor(const FileName: string; Index: Integer;
+  ColorLevel: Integer): Boolean;
+var
+  F: TFileStream;
+  B: array[0..15] of Byte;
+  Base, N: Cardinal;
+  I: Integer;
+  Tag: AnsiString;
+
+  function U32(P: Integer): Cardinal;
+  begin
+    Result := (Cardinal(B[P]) shl 24) or (Cardinal(B[P + 1]) shl 16) or
+      (Cardinal(B[P + 2]) shl 8) or B[P + 3];
+  end;
+
+  procedure ReadAt(Pos: Int64; Count: Integer);
+  begin
+    F.Position := Pos;
+    F.ReadBuffer(B, Count);
+  end;
+
+begin
+  Result := False;
+  try
+    F := TFileStream.Create(FileName, fmOpenRead or fmShareDenyNone);
+  except
+    Exit;
+  end;
+  try
+    try
+      Base := 0;
+      ReadAt(0, 12);
+      if U32(0) = $74746366 then // 'ttcf'
+      begin
+        if Cardinal(Index) >= U32(8) then Exit;
+        ReadAt(12 + 4 * Index, 4);
+        Base := U32(0);
+        ReadAt(Base, 12);
+      end;
+      N := (Cardinal(B[4]) shl 8) or B[5];
+      for I := 0 to Integer(N) - 1 do
+      begin
+        ReadAt(Base + 12 + 16 * I, 16);
+        SetString(Tag, PAnsiChar(@B[0]), 4);
+        if (Tag = 'CBDT') or (Tag = 'sbix') then
+          Exit(True);
+        if (Tag = 'COLR') and (ColorLevel >= 0) then
+        begin
+          ReadAt(U32(8), 2);
+          if ((Cardinal(B[0]) shl 8) or B[1]) <= Cardinal(ColorLevel) then
+            Exit(True);
+        end;
+      end;
+    except
+      Result := False;
+    end;
+  finally
+    F.Free;
+  end;
+end;
+
+// Big-endian values of font tables
+function TableU16(const B: TBytes; Off: Int64): Cardinal;
+begin
+  if (Off < 0) or (Off + 2 > Length(B)) then Exit(0);
+  Result := (Cardinal(B[Off]) shl 8) or B[Off + 1];
+end;
+
+function TableU24(const B: TBytes; Off: Int64): Cardinal;
+begin
+  if (Off < 0) or (Off + 3 > Length(B)) then Exit(0);
+  Result := (Cardinal(B[Off]) shl 16) or (Cardinal(B[Off + 1]) shl 8) or
+    B[Off + 2];
+end;
+
+function TableU32(const B: TBytes; Off: Int64): Cardinal;
+begin
+  if (Off < 0) or (Off + 4 > Length(B)) then Exit(0);
+  Result := (Cardinal(B[Off]) shl 24) or (Cardinal(B[Off + 1]) shl 16) or
+    (Cardinal(B[Off + 2]) shl 8) or B[Off + 3];
+end;
+
+// A table of the face Index of a font file; empty if it has none
+function ReadFontTable(const FileName: string; Index: Integer;
+  const Tag: AnsiString): TBytes;
+var
+  F: TFileStream;
+  B: array[0..15] of Byte;
+  Base, N, Off, Len: Cardinal;
+  I: Integer;
+  T: AnsiString;
+
+  function U32(P: Integer): Cardinal;
+  begin
+    Result := (Cardinal(B[P]) shl 24) or (Cardinal(B[P + 1]) shl 16) or
+      (Cardinal(B[P + 2]) shl 8) or B[P + 3];
+  end;
+
+  procedure ReadAt(Pos: Int64; Count: Integer);
+  begin
+    F.Position := Pos;
+    F.ReadBuffer(B, Count);
+  end;
+
+begin
+  Result := nil;
+  try
+    F := TFileStream.Create(FileName, fmOpenRead or fmShareDenyNone);
+  except
+    Exit;
+  end;
+  try
+    try
+      Base := 0;
+      ReadAt(0, 12);
+      if U32(0) = $74746366 then // 'ttcf'
+      begin
+        if Cardinal(Index) >= U32(8) then Exit;
+        ReadAt(12 + 4 * Index, 4);
+        Base := U32(0);
+        ReadAt(Base, 12);
+      end;
+      N := (Cardinal(B[4]) shl 8) or B[5];
+      for I := 0 to Integer(N) - 1 do
+      begin
+        ReadAt(Base + 12 + 16 * I, 16);
+        SetString(T, PAnsiChar(@B[0]), 4);
+        if T = Tag then
+        begin
+          Off := U32(8);
+          Len := U32(12);
+          if Int64(Off) + Len > F.Size then Exit;
+          SetLength(Result, Len);
+          if Len > 0 then
+          begin
+            F.Position := Off;
+            F.ReadBuffer(Result[0], Len);
+          end;
+          Exit;
+        end;
+      end;
+    except
+      Result := nil;
+    end;
+  finally
+    F.Free;
+  end;
+end;
+
+// The variation sequences of a font (cmap subtable of format 14): triples
+// of selector, first and last character
+function FontVariations(const FileName: string;
+  Index: Integer): TPixieUInt32Array;
+var
+  B: TBytes;
+  N, Sub, Sel, DefOff, NonOff, Cnt, First, Count: Cardinal;
+  I, J: Integer;
+
+  procedure Put(S, Lo, Hi: Cardinal);
+  begin
+    if Count + 3 > Cardinal(Length(Result)) then
+      SetLength(Result, Count * 2 + 48);
+    Result[Count] := S;
+    Result[Count + 1] := Lo;
+    Result[Count + 2] := Hi;
+    Inc(Count, 3);
+  end;
+
+begin
+  Result := nil;
+  Count := 0;
+  B := ReadFontTable(FileName, Index, 'cmap');
+  N := TableU16(B, 2);
+  Sub := 0;
+  for I := 0 to Integer(N) - 1 do
+    if (TableU16(B, 4 + 8 * I) = 0) and (TableU16(B, 6 + 8 * I) = 5) then
+      Sub := TableU32(B, 8 + 8 * I);
+  if (Sub = 0) or (TableU16(B, Sub) <> 14) then Exit;
+  N := TableU32(B, Sub + 6);
+  for I := 0 to Integer(N) - 1 do
+  begin
+    Sel := TableU24(B, Sub + 10 + 11 * I);
+    DefOff := TableU32(B, Sub + 13 + 11 * I);
+    NonOff := TableU32(B, Sub + 17 + 11 * I);
+    if DefOff <> 0 then
+    begin
+      Cnt := TableU32(B, Sub + DefOff);
+      for J := 0 to Integer(Cnt) - 1 do
+      begin
+        First := TableU24(B, Sub + DefOff + 4 + 4 * J);
+        Put(Sel, First, First + B[Sub + DefOff + 7 + 4 * J]);
+      end;
+    end;
+    if NonOff <> 0 then
+    begin
+      Cnt := TableU32(B, Sub + NonOff);
+      for J := 0 to Integer(Cnt) - 1 do
+      begin
+        First := TableU24(B, Sub + NonOff + 4 + 5 * J);
+        Put(Sel, First, First);
+      end;
+    end;
+  end;
+  SetLength(Result, Count);
+end;
+
+// The characters of a font whose glyphs are layers of colour glyphs
+// (COLR) with no outline of their own (glyf), sorted
+function FontColorOnlyChars(const FileName: string;
+  Index: Integer): TPixieUInt32Array;
+var
+  Colr, Cmap, Head, Loca: TBytes;
+  IsColor: array of Boolean;
+  Short: Boolean;
+  N, Sub, Fmt, Glyphs, G, Off, Count: Cardinal;
+  I: Integer;
+  SegX2, Start, Stop, Delta, RangeOff, C: Cardinal;
+
+  procedure Mark(Glyph: Cardinal);
+  var
+    A, Z: Cardinal;
+  begin
+    if Glyph >= Glyphs then Exit;
+    if Short then
+    begin
+      A := TableU16(Loca, 2 * Glyph);
+      Z := TableU16(Loca, 2 * Glyph + 2);
+    end
+    else
+    begin
+      A := TableU32(Loca, 4 * Glyph);
+      Z := TableU32(Loca, 4 * Glyph + 4);
+    end;
+    IsColor[Glyph] := Z <= A;
+  end;
+
+  procedure Add(Ch, Glyph: Cardinal);
+  begin
+    if (Glyph >= Glyphs) or not IsColor[Glyph] then Exit;
+    if Count >= Cardinal(Length(Result)) then
+      SetLength(Result, Count * 2 + 64);
+    Result[Count] := Ch;
+    Inc(Count);
+  end;
+
+  procedure Sort(L, R: Integer);
+  var
+    I, J: Integer;
+    P, T: UInt32;
+  begin
+    repeat
+      I := L;
+      J := R;
+      P := Result[(L + R) shr 1];
+      repeat
+        while Result[I] < P do Inc(I);
+        while Result[J] > P do Dec(J);
+        if I <= J then
+        begin
+          T := Result[I];
+          Result[I] := Result[J];
+          Result[J] := T;
+          Inc(I);
+          Dec(J);
+        end;
+      until I > J;
+      if L < J then Sort(L, J);
+      L := I;
+    until I >= R;
+  end;
+
+begin
+  Result := nil;
+  Count := 0;
+  Colr := ReadFontTable(FileName, Index, 'COLR');
+  Loca := ReadFontTable(FileName, Index, 'loca');
+  Head := ReadFontTable(FileName, Index, 'head');
+  if (Length(Colr) < 14) or (Length(Loca) = 0) or (Length(Head) < 54) then
+    Exit;
+  Short := TableU16(Head, 50) = 0;
+  if Short then
+    Glyphs := Length(Loca) div 2
+  else
+    Glyphs := Length(Loca) div 4;
+  if Glyphs > 0 then
+    Dec(Glyphs);
+  SetLength(IsColor, Glyphs);
+  // The base glyphs of version 0 and of version 1
+  N := TableU16(Colr, 2);
+  Off := TableU32(Colr, 4);
+  for I := 0 to Integer(N) - 1 do
+    Mark(TableU16(Colr, Off + 6 * I));
+  if (TableU16(Colr, 0) >= 1) and (Length(Colr) >= 18) then
+  begin
+    Off := TableU32(Colr, 14);
+    if Off <> 0 then
+    begin
+      N := TableU32(Colr, Off);
+      for I := 0 to Integer(N) - 1 do
+        Mark(TableU16(Colr, Off + 4 + 6 * I));
+    end;
+  end;
+  // The characters of these glyphs (cmap: format 12, else format 4)
+  Cmap := ReadFontTable(FileName, Index, 'cmap');
+  N := TableU16(Cmap, 2);
+  Sub := 0;
+  for I := 0 to Integer(N) - 1 do
+  begin
+    Off := TableU32(Cmap, 8 + 8 * I);
+    Fmt := TableU16(Cmap, Off);
+    if (Fmt = 12) or ((Fmt = 4) and ((Sub = 0) or
+       (TableU16(Cmap, Sub) <> 12))) then
+      Sub := Off;
+  end;
+  if Sub = 0 then Exit;
+  if TableU16(Cmap, Sub) = 12 then
+  begin
+    N := TableU32(Cmap, Sub + 12);
+    for I := 0 to Integer(N) - 1 do
+    begin
+      Start := TableU32(Cmap, Sub + 16 + 12 * I);
+      Stop := TableU32(Cmap, Sub + 20 + 12 * I);
+      G := TableU32(Cmap, Sub + 24 + 12 * I);
+      if (Stop < Start) or (Stop - Start > $10FFFF) then Continue;
+      for C := Start to Stop do
+        Add(C, G + C - Start);
+    end;
+  end
+  else
+  begin
+    SegX2 := TableU16(Cmap, Sub + 6);
+    for I := 0 to Integer(SegX2 div 2) - 1 do
+    begin
+      Stop := TableU16(Cmap, Sub + 14 + 2 * I);
+      Start := TableU16(Cmap, Sub + 16 + SegX2 + 2 * I);
+      Delta := TableU16(Cmap, Sub + 16 + 2 * SegX2 + 2 * I);
+      Off := Sub + 16 + 3 * SegX2 + 2 * I;
+      RangeOff := TableU16(Cmap, Off);
+      if (Stop < Start) or (Start = $FFFF) then Continue;
+      for C := Start to Stop do
+      begin
+        if RangeOff = 0 then
+          G := (C + Delta) and $FFFF
+        else
+        begin
+          G := TableU16(Cmap, Off + RangeOff + 2 * (C - Start));
+          if G <> 0 then
+            G := (G + Delta) and $FFFF;
+        end;
+        if G <> 0 then
+          Add(C, G);
+      end;
+    end;
+  end;
+  SetLength(Result, Count);
+  if Count > 1 then
+    Sort(0, Count - 1);
+end;
+
+function TPixieFcFamilies.Count: Integer;
+begin
+  Result := Length(FNames);
+end;
+
+// A CSS generic family: the system always has a font for it
+function IsGenericFamily(const Name: string): Boolean;
+const
+  Generic: array[0..12] of string = ('serif', 'sans-serif', 'monospace',
+    'cursive', 'fantasy', 'system-ui', 'ui-serif', 'ui-sans-serif',
+    'ui-monospace', 'ui-rounded', 'emoji', 'math', 'fangsong');
+var
+  I: Integer;
+begin
+  for I := 0 to High(Generic) do
+    if SameText(Name, Generic[I]) then
+      Exit(True);
+  Result := False;
+end;
+
+procedure TPixieFcFamilies.Lookup(Index: Integer);
+const
+  FcMatchPattern = 0;
+  FcResultMatch = 0;
+  FcTypeString = 3;
+  FcValueBindingWeak = 0;
+  FcSetApplication = 1;
+  FC_SLANT_ROMAN = 0;
+  FC_SLANT_ITALIC = 100;
+var
+  P, R, CS, F: Pointer;
+  Res, Binding, B, Want: LongInt;
+  V: TPixieFcValue;
+  S: PAnsiChar;
+  Strong: array of string;
+  AppFiles: array of string;
+  I, J, K, Score, Best: Integer;
+  There: Boolean;
+  Apps, Sorted: PPixieFcFontSet;
+
+  function FontOf(Pat: Pointer; out Name: string): Boolean;
+  begin
+    Result := FcPatternGetString(Pat, 'file', 0, S) = FcResultMatch;
+    if Result then
+      Name := string(UTF8String(S));
+  end;
+
+  function HasFamily(Pat: Pointer; const Name: string): Boolean;
+  var
+    N: Integer;
+  begin
+    N := 0;
+    while FcPatternGetString(Pat, 'family', N, S) = FcResultMatch do
+    begin
+      if SameText(string(UTF8String(S)), Name) then
+        Exit(True);
+      Inc(N);
+    end;
+    Result := False;
+  end;
+
+  function IsAppFont(Pat: Pointer): Boolean;
+  var
+    N: Integer;
+    Name: string;
+  begin
+    Result := False;
+    if not FontOf(Pat, Name) then Exit;
+    for N := 0 to High(AppFiles) do
+      if AppFiles[N] = Name then
+        Exit(True);
+  end;
+
+begin
+  FState[Index] := -1;
+  if not PixieFontconfigAvailable then Exit;
+  P := FcPatternCreate();
+  if P = nil then Exit;
+  FcPatternAddString(P, 'family', PAnsiChar(UTF8Encode(FNames[Index])));
+  if Assigned(FcWeightFromOpenType) then
+    FcPatternAddInteger(P, 'weight', FcWeightFromOpenType(FWeight));
+  if FItalic then
+    FcPatternAddInteger(P, 'slant', FC_SLANT_ITALIC)
+  else
+    FcPatternAddInteger(P, 'slant', FC_SLANT_ROMAN);
+  FcConfigSubstitute(FConfig, P, FcMatchPattern);
+  FcDefaultSubstitute(P);
+  // The families of the pattern bound strongly: the family and the
+  // families fontconfig puts in its place
+  Strong := nil;
+  if Assigned(FcPatternGetWithBinding) then
+  begin
+    I := 0;
+    while FcPatternGetWithBinding(P, 'family', I, V, Binding) =
+      FcResultMatch do
+    begin
+      if (V.Kind = FcTypeString) and (Binding <> FcValueBindingWeak) and
+         (V.U.S <> nil) then
+      begin
+        SetLength(Strong, Length(Strong) + 1);
+        Strong[High(Strong)] := LowerCase(string(UTF8String(V.U.S)));
+      end;
+      Inc(I);
+    end;
+  end
+  else
+  begin
+    SetLength(Strong, 1);
+    Strong[0] := LowerCase(FNames[Index]);
+  end;
+  // The fonts of @font-face: the application fonts of the configuration
+  AppFiles := nil;
+  Apps := nil;
+  if Assigned(FcConfigGetFonts) then
+    Apps := PPixieFcFontSet(FcConfigGetFonts(FConfig, FcSetApplication));
+  if Apps <> nil then
+  begin
+    SetLength(AppFiles, Apps^.NFont);
+    for I := 0 to Apps^.NFont - 1 do
+      FontOf(Apps^.Fonts[I], AppFiles[I]);
+  end;
+  FAppFiles := Copy(AppFiles);
+  R := nil;
+  There := False;
+  if (Index < FEmoji) and (Apps <> nil) and
+     Assigned(FcPatternDuplicate) then
+  begin
+    // A family of @font-face is its font, as a browser takes it, not the
+    // font fontconfig would choose by its name (fontconfig gives a family
+    // it counts as emoji its colour emoji font)
+    if Assigned(FcWeightFromOpenType) then
+      Want := FcWeightFromOpenType(FWeight)
+    else
+      Want := 80;
+    Best := -1;
+    K := -1;
+    for I := 0 to Apps^.NFont - 1 do
+    begin
+      F := Apps^.Fonts[I];
+      if not HasFamily(F, FNames[Index]) then Continue;
+      Score := 0;
+      if Assigned(FcPatternGetInteger) and
+         (FcPatternGetInteger(F, 'weight', 0, B) = FcResultMatch) then
+        Score := Abs(B - Want);
+      if Assigned(FcPatternGetInteger) and
+         (FcPatternGetInteger(F, 'slant', 0, B) = FcResultMatch) and
+         ((B <> FC_SLANT_ROMAN) <> FItalic) then
+        Inc(Score, 10000);
+      if (Best < 0) or (Score < Best) then
+      begin
+        Best := Score;
+        K := I;
+      end;
+    end;
+    if K >= 0 then
+    begin
+      R := FcPatternDuplicate(Apps^.Fonts[K]);
+      There := R <> nil;
+    end;
+  end
+  else if (Index = FEmoji) and Assigned(FcFontSort) and
+     Assigned(FcFontSetDestroy) then
+  begin
+    // The emoji fonts of the system: the first colour font, not one of
+    // @font-face, as a browser falls back to the fonts of the system
+    Sorted := PPixieFcFontSet(FcFontSort(FConfig, P, 0, nil, Res));
+    if Sorted <> nil then
+    begin
+      for I := 0 to Sorted^.NFont - 1 do
+      begin
+        F := Sorted^.Fonts[I];
+        if (FcPatternGetBool(F, 'color', 0, B) = FcResultMatch) and
+           (B <> 0) and not IsAppFont(F) then
+        begin
+          R := FcPatternDuplicate(F);
+          Break;
+        end;
+      end;
+      FcFontSetDestroy(Sorted);
+    end;
+    There := R <> nil;
+    if There and (FcPatternGetString(R, 'family', 0, S) = FcResultMatch) then
+      FNames[Index] := string(UTF8String(S));
+  end;
+  if R = nil then
+    R := FcFontMatch(FConfig, P, Res);
+  FcPatternDestroy(P);
+  if R = nil then Exit;
+  try
+    // The first family of the list is the family of the font: its font is
+    // the one the text system takes for it, whatever its family; the
+    // system has a font for a generic family
+    There := There or (Index = 0) or IsGenericFamily(FNames[Index]);
+    I := 0;
+    while not There and
+      (FcPatternGetString(R, 'family', I, S) = FcResultMatch) do
+    begin
+      for J := 0 to High(Strong) do
+        if Strong[J] = LowerCase(string(UTF8String(S))) then
+          There := True;
+      Inc(I);
+    end;
+    if not There then Exit;
+    if FcPatternGetString(R, 'family', 0, S) = FcResultMatch then
+      FFontFamilies[Index] := string(UTF8String(S));
+    if FcPatternGetCharSet(R, 'charset', 0, CS) <> FcResultMatch then Exit;
+    FCharSets[Index] := FcCharSetCopy(CS);
+    FColor[Index] := (FcPatternGetBool(R, 'color', 0, B) = FcResultMatch) and
+      (B <> 0);
+    if FcPatternGetString(R, 'file', 0, S) = FcResultMatch then
+    begin
+      FFiles[Index] := string(UTF8String(S));
+      if not Assigned(FcPatternGetInteger) or
+         (FcPatternGetInteger(R, 'index', 0, B) <> FcResultMatch) then
+        B := 0;
+      FFaces[Index] := B and $FFFF;
+    end;
+    // Colour glyphs the canvas draws in colour, by the tables of the font;
+    // the characters of colour layers it does not draw are not there
+    if FColor[Index] and (FFiles[Index] <> '') then
+    begin
+      FColor[Index] := FontFileHasColor(FFiles[Index], FFaces[Index],
+        FColorLevel);
+      if not FColor[Index] then
+        FBlank[Index] := FontColorOnlyChars(FFiles[Index], FFaces[Index]);
+    end;
+    FState[Index] := 1;
+  finally
+    FcPatternDestroy(R);
+  end;
+end;
+
+function TPixieFcFamilies.Probe(Index: Integer; Codepoint: UInt32;
+  out Color: Boolean): Boolean;
+var
+  Lo, Hi, Mid: Integer;
+begin
+  Result := False;
+  Color := False;
+  if (Index < 0) or (Index >= Length(FNames)) then Exit;
+  if FState[Index] = 0 then
+    Lookup(Index);
+  if FState[Index] < 0 then Exit;
+  Color := FColor[Index];
+  Result := FcCharSetHasChar(FCharSets[Index], Codepoint) <> 0;
+  if Result and (FBlank[Index] <> nil) then
+  begin
+    Lo := 0;
+    Hi := High(FBlank[Index]);
+    while Lo <= Hi do
+    begin
+      Mid := (Lo + Hi) div 2;
+      if FBlank[Index][Mid] = Codepoint then
+        Exit(False);
+      if FBlank[Index][Mid] < Codepoint then
+        Lo := Mid + 1
+      else
+        Hi := Mid - 1;
+    end;
+  end;
+end;
+
+function TPixieFcFamilies.Variation(Index: Integer;
+  Codepoint, Selector: UInt32): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  if (Index < 0) or (Index >= Length(FNames)) then Exit;
+  if FState[Index] = 0 then
+    Lookup(Index);
+  if FState[Index] < 0 then Exit;
+  if not FVarState[Index] then
+  begin
+    FVarState[Index] := True;
+    if FFiles[Index] <> '' then
+      FVars[Index] := FontVariations(FFiles[Index], FFaces[Index]);
+  end;
+  I := 0;
+  while I + 2 <= High(FVars[Index]) do
+  begin
+    if (FVars[Index][I] = Selector) and (Codepoint >= FVars[Index][I + 1]) and
+       (Codepoint <= FVars[Index][I + 2]) then
+      Exit(True);
+    Inc(I, 3);
+  end;
+end;
+
+// A family of the font fallback of the system: the family of the font
+// Pattern, with its characters and colour as Lookup has them
+function TPixieFcFamilies.AddFamily(Pattern: Pointer): Integer;
+const
+  FcResultMatch = 0;
+var
+  S: PAnsiChar;
+  CS: Pointer;
+  B: LongInt;
+  Name: string;
+  I: Integer;
+begin
+  Result := -1;
+  if FcPatternGetString(Pattern, 'family', 0, S) <> FcResultMatch then Exit;
+  Name := string(UTF8String(S));
+  for I := FEmoji + 1 to High(FNames) do
+    if FNames[I] = Name then
+      Exit(I);
+  if FcPatternGetCharSet(Pattern, 'charset', 0, CS) <> FcResultMatch then
+    Exit;
+  Result := Length(FNames);
+  SetLength(FNames, Result + 1);
+  SetLength(FState, Result + 1);
+  SetLength(FCharSets, Result + 1);
+  SetLength(FColor, Result + 1);
+  SetLength(FFontFamilies, Result + 1);
+  SetLength(FFiles, Result + 1);
+  SetLength(FFaces, Result + 1);
+  SetLength(FBlank, Result + 1);
+  SetLength(FVarState, Result + 1);
+  SetLength(FVars, Result + 1);
+  FNames[Result] := Name;
+  FFontFamilies[Result] := Name;
+  FCharSets[Result] := FcCharSetCopy(CS);
+  FState[Result] := 1;
+  if FcPatternGetString(Pattern, 'file', 0, S) = FcResultMatch then
+    FFiles[Result] := string(UTF8String(S));
+  if not Assigned(FcPatternGetInteger) or
+     (FcPatternGetInteger(Pattern, 'index', 0, B) <> FcResultMatch) then
+    B := 0;
+  FFaces[Result] := B and $FFFF;
+  FColor[Result] := (FcPatternGetBool(Pattern, 'color', 0, B) =
+    FcResultMatch) and (B <> 0) and (FFiles[Result] <> '') and
+    FontFileHasColor(FFiles[Result], FFaces[Result], FColorLevel);
+end;
+
+function TPixieFcFamilies.Fallback(Codepoint: UInt32; Color: Boolean): Integer;
+const
+  FcMatchPattern = 0;
+  FcResultMatch = 0;
+var
+  P, F, CS: Pointer;
+  Res, B: LongInt;
+  S: PAnsiChar;
+  I, J, Any: Integer;
+  App, C: Boolean;
+  Fonts: PPixieFcFontSet;
+begin
+  Result := -1;
+  // Only with fonts of @font-face; else the fallback of the text system
+  if FState[0] = 0 then
+    Lookup(0);
+  if (FAppFiles = nil) or not Assigned(FcFontSort) or
+     not Assigned(FcFontSetDestroy) then
+    Exit;
+  if not FFallbackDone then
+  begin
+    FFallbackDone := True;
+    P := FcPatternCreate();
+    if P = nil then Exit;
+    FcPatternAddString(P, 'family', PAnsiChar(UTF8Encode(FNames[0])));
+    FcConfigSubstitute(FConfig, P, FcMatchPattern);
+    FcDefaultSubstitute(P);
+    FFallbacks := FcFontSort(FConfig, P, 0, nil, Res);
+    FcPatternDestroy(P);
+  end;
+  if FFallbacks = nil then Exit;
+  // A colour font for emoji (the emoji fonts first), else the first font
+  // with no colour glyphs, else the first font
+  if Color and Probe(FEmoji, Codepoint, C) then
+    Exit(FEmoji);
+  Fonts := PPixieFcFontSet(FFallbacks);
+  Any := -1;
+  for I := 0 to Fonts^.NFont - 1 do
+  begin
+    F := Fonts^.Fonts[I];
+    if (FcPatternGetCharSet(F, 'charset', 0, CS) <> FcResultMatch) or
+       (FcCharSetHasChar(CS, Codepoint) = 0) then
+      Continue;
+    App := False;
+    if FcPatternGetString(F, 'file', 0, S) = FcResultMatch then
+      for J := 0 to High(FAppFiles) do
+        if FAppFiles[J] = string(UTF8String(S)) then
+          App := True;
+    if App then Continue;
+    C := (FcPatternGetBool(F, 'color', 0, B) = FcResultMatch) and (B <> 0);
+    if C = Color then
+      Exit(AddFamily(F));
+    if Any < 0 then
+      Any := I;
+  end;
+  if Any >= 0 then
+    Result := AddFamily(Fonts^.Fonts[Any]);
+end;
+
+function TPixieFcFamilies.FontFamily(Index: Integer): string;
+begin
+  Result := '';
+  if (Index < 0) or (Index >= Length(FNames)) then Exit;
+  if FState[Index] = 0 then
+    Lookup(Index);
+  Result := FFontFamilies[Index];
+  if Result = '' then
+    Result := FNames[Index];
+end;
+
+function TPixieFcFamilies.Runs(const Text: string): TPixieFamilyRuns;
+begin
+  Result := PixieFamilyRuns(Text, FEmoji, Probe, Variation, FEmoji,
+    Fallback);
+end;
+{$ENDIF}
 
 // Big-endian values of font data
 function FontU16(const B: TBytes; Off: Integer): Cardinal;
