@@ -1663,6 +1663,43 @@ type
       out glyphRunAnalysis: IDWriteGlyphRunAnalysis): HResult; stdcall;
   end;
 
+  // IDWriteTextAnalysisSource: the text IDWriteFontFallback maps
+  IDWriteTextAnalysisSource = interface(IUnknown)
+  ['{688e1a58-5094-47c8-adc8-fbcea60ae92b}']
+    function GetTextAtPosition(textPosition: UINT32;
+      out textString: PWCHAR; out textLength: UINT32): HResult; stdcall;
+    function GetTextBeforePosition(textPosition: UINT32;
+      out textString: PWCHAR; out textLength: UINT32): HResult; stdcall;
+    function GetParagraphReadingDirection: TDwriteReadingDirection; stdcall;
+    function GetLocaleName(textPosition: UINT32; out textLength: UINT32;
+      out localeName: PWCHAR): HResult; stdcall;
+    function GetNumberSubstitution(textPosition: UINT32;
+      out textLength: UINT32;
+      out numberSubstitution: IUnknown): HResult; stdcall;
+  end;
+
+  // IDWriteFontFallback (Windows 8.1): the font fallback of the system
+  IDWriteFontFallback = interface(IUnknown)
+  ['{efa008f9-f7a1-48bf-b05c-f224713cc0ff}']
+    function MapCharacters(const analysisSource: IDWriteTextAnalysisSource;
+      textPosition, textLength: UINT32;
+      const baseFontCollection: IDWriteFontCollection;
+      baseFamilyName: PWCHAR; baseWeight: TDwriteFontWeight;
+      baseStyle: TDwriteFontStyle; baseStretch: TDwriteFontStretch;
+      out mappedLength: UINT32; out mappedFont: IDWriteFont;
+      out scale: FLOAT): HResult; stdcall;
+  end;
+
+  // IDWriteFactory2 (Windows 8.1): only GetSystemFontFallback is used
+  IDWriteFactory2 = interface(IDWriteFactory)
+  ['{0439fc60-ca44-4994-8dee-3a9af7b732ec}']
+    // IDWriteFactory1 (2 methods)
+    function GetEudcFontCollection_: HResult; stdcall;
+    function CreateCustomRenderingParams1_: HResult; stdcall;
+    function GetSystemFontFallback(
+      out fontFallback: IDWriteFontFallback): HResult; stdcall;
+  end;
+
 // =========================================================================
 // Section 15 -- WIC interfaces
 // =========================================================================

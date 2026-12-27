@@ -279,7 +279,8 @@ type
     procedure GetMetrics_; stdcall;
     function GetGlyphCount_: Word; stdcall;
     function GetDesignGlyphMetrics_: HResult; stdcall;
-    function GetGlyphIndices_: HResult; stdcall;
+    function GetGlyphIndices(codePoints: PCardinal; codePointCount: Cardinal;
+      glyphIndices: PWord): HResult; stdcall;
     function TryGetFontTable(openTypeTableTag: Cardinal;
       out tableData: Pointer; out tableSize: Cardinal;
       out tableContext: Pointer; out exists: LongBool): HResult; stdcall;
@@ -696,28 +697,50 @@ type
 
   TPdfDWriteMatcher = class;
 
-  // The families the D2D canvas draws runs of emoji and text presentation
-  // of a font in (TPixieD2DFamilies): the family of the font, the other
-  // families of its CSS list, Segoe UI Emoji and Segoe UI Symbol
+  // The families of the CSS list of a font as the D2D canvas draws a text
+  // with them (TPixieD2DFamilies, PixieFamilyRuns): the families of the
+  // list, the first the family of the font, then the fonts of the system
+  // its font fallback and Fallback give emoji no family of the list has
   TPdfDWFamilies = class
   private
     FMatcher: TPdfDWriteMatcher;
     FNames: array of string;
     FFonts: array of IPdfDWFont;
+    FFaces: array of IPdfDWFontFace;
     FState: array of Integer;  // 0: not looked up, 1: found, -1: missing
     FColor: array of Boolean;
+    FTables: array of TPixieFontTables;
+    FVarDone: array of Boolean;
     FWeight: Integer;
     FItalic: Boolean;
-    FChoices: TDictionary<UInt64, Integer>;
+    FColorLevel: Integer;
+    FCount: Integer;
+    FHas: TDictionary<UInt64, Boolean>;
+    FRuns: TDictionary<UnicodeString, TPixieFamilyRuns>;
+    FSystemFamily: array of Boolean;  // a font of the system, not the list
+    FStretches: array of Integer;
+    FFallbacks: TDictionary<UInt64, Integer>;
+    FCover: array of Integer;
+    FCoverIndex: Integer;
+    procedure Lookup(Index: Integer);
+    function FindEntry(Index: Integer; out Family: IPdfDWFontFamily;
+      out Stretch: Integer; out Collection: IPdfDWFontCollection;
+      out FamilyName: UnicodeString): Boolean;
+    function SystemFamily(const Font: IPdfDWFont): Integer;
+    function CoverHas(Codepoint: UInt32): Boolean;
     function Probe(Index: Integer; Codepoint: UInt32;
       out Color: Boolean): Boolean;
+    function Variation(Index: Integer; Codepoint, Selector: UInt32): Boolean;
+    function Fallback(Codepoint: UInt32; Color: Boolean): Integer;
   public
     constructor Create(AMatcher: TPdfDWriteMatcher; Weight: Integer;
-      Italic: Boolean);
+      Italic: Boolean; ColorLevel: Integer);
     destructor Destroy; override;
     procedure Add(const Name: string);
-    // The family of the list a run is drawn in (PixiePresentationFamily)
-    function Choice(Emoji: Boolean; Codepoint: UInt32): Integer;
+    // After the list (fonts of the system Fallback gives emoji)
+    procedure AddSystem;
+    // The runs of a text and the families they are drawn in
+    function Runs(const Text: UnicodeString): TPixieFamilyRuns;
     // Sets the family of the runs of the text of the layout
     procedure Apply(const Text: UnicodeString;
       const Layout: IPdfDWTextLayout);
@@ -1342,18 +1365,24 @@ end;
 { TPdfDWFamilies }
 
 constructor TPdfDWFamilies.Create(AMatcher: TPdfDWriteMatcher;
-  Weight: Integer; Italic: Boolean);
+  Weight: Integer; Italic: Boolean; ColorLevel: Integer);
 begin
   inherited Create;
   FMatcher := AMatcher;
   FWeight := Weight;
   FItalic := Italic;
-  FChoices := TDictionary<UInt64, Integer>.Create;
+  FColorLevel := ColorLevel;
+  FCount := 0;
+  FHas := TDictionary<UInt64, Boolean>.Create;
+  FRuns := TDictionary<UnicodeString, TPixieFamilyRuns>.Create;
+  FFallbacks := TDictionary<UInt64, Integer>.Create;
 end;
 
 destructor TPdfDWFamilies.Destroy;
 begin
-  FChoices.Free;
+  FFallbacks.Free;
+  FRuns.Free;
+  FHas.Free;
   inherited Destroy;
 end;
 
@@ -1364,90 +1393,309 @@ begin
   N := Length(FNames);
   SetLength(FNames, N + 1);
   SetLength(FFonts, N + 1);
+  SetLength(FFaces, N + 1);
   SetLength(FState, N + 1);
   SetLength(FColor, N + 1);
+  SetLength(FTables, N + 1);
+  SetLength(FVarDone, N + 1);
+  SetLength(FSystemFamily, N + 1);
+  SetLength(FStretches, N + 1);
+  SetLength(FCover, N + 1);
   FNames[N] := Name;
   FState[N] := 0;
   FColor[N] := False;
+  FVarDone[N] := False;
+  FSystemFamily[N] := False;
+  FStretches[N] := DWRITE_FONT_STRETCH_NORMAL;
+  FCover[N] := -1;
 end;
 
-function TPdfDWFamilies.Probe(Index: Integer; Codepoint: UInt32;
-  out Color: Boolean): Boolean;
+procedure TPdfDWFamilies.AddSystem;
+begin
+  FCount := Length(FNames);
+end;
+
+// The family of an entry: of the list as FindFamily finds it, of the
+// system in the collection of the system
+function TPdfDWFamilies.FindEntry(Index: Integer;
+  out Family: IPdfDWFontFamily; out Stretch: Integer;
+  out Collection: IPdfDWFontCollection;
+  out FamilyName: UnicodeString): Boolean;
+var
+  I: Cardinal;
+  Exists: LongBool;
+begin
+  if not FSystemFamily[Index] then
+    Exit(FMatcher.FindFamily(FNames[Index], Family, Stretch, Collection,
+      FamilyName));
+  Result := False;
+  Family := nil;
+  Stretch := FStretches[Index];
+  Collection := FMatcher.FSystem;
+  FamilyName := UnicodeString(FNames[Index]);
+  if (Collection = nil) or Failed(Collection.FindFamilyName(
+    PWideChar(FamilyName), I, Exists)) or not Exists then Exit;
+  Result := Succeeded(Collection.GetFontFamily(I, Family)) and
+    (Family <> nil);
+end;
+
+// As TPixieD2DFamilies.SystemFamily
+function TPdfDWFamilies.SystemFamily(const Font: IPdfDWFont): Integer;
+var
+  Family: IPdfDWFontFamily;
+  Names: IPdfDWLocalizedStrings;
+  Name: string;
+  I: Integer;
+begin
+  Result := -1;
+  if (Font = nil) or Failed(Font.GetFontFamily(Family)) or
+     (Family = nil) or Failed(Family.GetFamilyNames(Names)) or
+     (Names = nil) then Exit;
+  Name := DWString(Names, 0);
+  if Name = '' then Exit;
+  for I := FCount to High(FNames) do
+    if FNames[I] = Name then
+      Exit(I);
+  Result := Length(FNames);
+  Add(Name);
+  FSystemFamily[Result] := True;
+  FStretches[Result] := Font.GetStretch;
+end;
+
+function TPdfDWFamilies.CoverHas(Codepoint: UInt32): Boolean;
+var
+  Exists: LongBool;
+begin
+  Result := Succeeded(FFonts[FCoverIndex].HasCharacter(Codepoint, Exists))
+    and Exists;
+end;
+
+// A copy of a table of a font face; empty if it has none
+function PdfDWFontTable(const Face: IPdfDWFontFace; Tag: Cardinal): TBytes;
+var
+  Data, Context: Pointer;
+  Size: Cardinal;
+  Exists: LongBool;
+begin
+  Result := nil;
+  if Succeeded(Face.TryGetFontTable(Tag, Data, Size, Context, Exists)) and
+     Exists then
+  begin
+    SetLength(Result, Size);
+    if Size > 0 then
+      Move(Data^, Result[0], Size);
+    Face.ReleaseFontTable(Context);
+  end;
+end;
+
+function PdfDWHasFontTable(const Face: IPdfDWFontFace;
+  Tag: Cardinal): Boolean;
+var
+  Data, Context: Pointer;
+  Size: Cardinal;
+  Exists: LongBool;
+begin
+  Result := Succeeded(Face.TryGetFontTable(Tag, Data, Size, Context,
+    Exists)) and Exists;
+  if Result then
+    Face.ReleaseFontTable(Context);
+end;
+
 const
-  // COLR, sbix, CBDT, 'SVG ' (DWRITE_MAKE_OPENTYPE_TAG)
-  ColorTables: array[0..3] of Cardinal =
-    ($524C4F43, $78696273, $54444243, $20475653);
+  // DWRITE_MAKE_OPENTYPE_TAG of COLR, sbix, CBDT, 'SVG ', head, loca, cmap
+  PdfTagColr = $524C4F43;
+  PdfTagSbix = $78696273;
+  PdfTagCbdt = $54444243;
+  PdfTagSvg = $20475653;
+  PdfTagHead = $64616568;
+  PdfTagLoca = $61636F6C;
+  PdfTagCmap = $70616D63;
+
+// As TPixieD2DFamilies.Lookup
+procedure TPdfDWFamilies.Lookup(Index: Integer);
 var
   Family: IPdfDWFontFamily;
   Collection: IPdfDWFontCollection;
   FamilyName: UnicodeString;
-  Stretch, T: Integer;
-  Face: IPdfDWFontFace;
-  Data, Context: Pointer;
-  Size: Cardinal;
+  Stretch: Integer;
+  Colr, Head, Loca: TBytes;
+  Bitmaps: Boolean;
+begin
+  FState[Index] := -1;
+  if FindEntry(Index, Family, Stretch, Collection, FamilyName) and
+     Succeeded(Family.GetFirstMatchingFont(DWWeight(FWeight), Stretch,
+       DWStyle(FItalic), FFonts[Index])) and (FFonts[Index] <> nil) then
+  begin
+    FState[Index] := 1;
+    Colr := nil;
+    Head := nil;
+    Loca := nil;
+    Bitmaps := False;
+    if Succeeded(FFonts[Index].CreateFontFace(FFaces[Index])) and
+       (FFaces[Index] <> nil) then
+    begin
+      Bitmaps := (FColorLevel >= 0) and
+        (PdfDWHasFontTable(FFaces[Index], PdfTagSbix) or
+         PdfDWHasFontTable(FFaces[Index], PdfTagCbdt) or
+         PdfDWHasFontTable(FFaces[Index], PdfTagSvg));
+      Colr := PdfDWFontTable(FFaces[Index], PdfTagColr);
+      if Colr <> nil then
+      begin
+        Head := PdfDWFontTable(FFaces[Index], PdfTagHead);
+        Loca := PdfDWFontTable(FFaces[Index], PdfTagLoca);
+      end;
+    end;
+    FTables[Index].Init(Colr, Head, Loca, Bitmaps, FColorLevel);
+    FColor[Index] := FTables[Index].Color;
+  end;
+end;
+
+function TPdfDWFamilies.Probe(Index: Integer; Codepoint: UInt32;
+  out Color: Boolean): Boolean;
+var
+  Key: UInt64;
   Exists: LongBool;
+  Cp: Cardinal;
+  Glyph: Word;
 begin
   Result := False;
   Color := False;
   if (Index < 0) or (Index >= Length(FNames)) then Exit;
   if FState[Index] = 0 then
-  begin
-    FState[Index] := -1;
-    if FMatcher.FindFamily(FNames[Index], Family, Stretch, Collection,
-         FamilyName) and
-       Succeeded(Family.GetFirstMatchingFont(DWWeight(FWeight), Stretch,
-         DWStyle(FItalic), FFonts[Index])) and (FFonts[Index] <> nil) then
-    begin
-      FState[Index] := 1;
-      if Succeeded(FFonts[Index].CreateFontFace(Face)) and (Face <> nil) then
-        for T := 0 to High(ColorTables) do
-          if Succeeded(Face.TryGetFontTable(ColorTables[T], Data, Size,
-            Context, Exists)) and Exists then
-          begin
-            Face.ReleaseFontTable(Context);
-            FColor[Index] := True;
-            Break;
-          end;
-    end;
-  end;
+    Lookup(Index);
   if FState[Index] < 0 then Exit;
   Color := FColor[Index];
+  Key := (UInt64(Index) shl 32) or Codepoint;
+  if FHas.TryGetValue(Key, Result) then Exit;
   Result := Succeeded(FFonts[Index].HasCharacter(Codepoint, Exists)) and
     Exists;
+  if Result and (FTables[Index].Colr <> nil) and (FFaces[Index] <> nil) then
+  begin
+    Cp := Codepoint;
+    Glyph := 0;
+    if Succeeded(FFaces[Index].GetGlyphIndices(@Cp, 1, @Glyph)) and
+       FTables[Index].Blank(Glyph) then
+      Result := False;
+  end;
+  FHas.Add(Key, Result);
 end;
 
-function TPdfDWFamilies.Choice(Emoji: Boolean; Codepoint: UInt32): Integer;
+function TPdfDWFamilies.Variation(Index: Integer;
+  Codepoint, Selector: UInt32): Boolean;
+begin
+  Result := False;
+  if (Index < 0) or (Index >= Length(FNames)) then Exit;
+  if FState[Index] = 0 then
+    Lookup(Index);
+  if FState[Index] < 0 then Exit;
+  if not FVarDone[Index] then
+  begin
+    FVarDone[Index] := True;
+    if FFaces[Index] <> nil then
+      FTables[Index].ReadVariations(PdfDWFontTable(FFaces[Index],
+        PdfTagCmap));
+  end;
+  Result := FTables[Index].HasVariation(Codepoint, Selector);
+end;
+
+function PdfUtf16(Codepoint: UInt32): UnicodeString; forward;
+
+// As TPixieD2DFamilies.Fallback
+function TPdfDWFamilies.Fallback(Codepoint: UInt32; Color: Boolean): Integer;
 var
   Key: UInt64;
+  Text: UnicodeString;
+  Source: IPdfDWTextAnalysisSource;
+  Mapped: Cardinal;
+  Font: IPdfDWFont;
+  Family: IPdfDWFontFamily;
+  SysFonts: IPdfDWFontCollection;
+  Scale: Single;
+  I, F, Best, Cover: Integer;
+  Exists: LongBool;
+  C: Boolean;
 begin
-  Key := UInt64(Codepoint) or (UInt64(Ord(Emoji)) shl 32);
-  if not FChoices.TryGetValue(Key, Result) then
+  Result := -1;
+  SysFonts := FMatcher.FSystem;
+  // Colour: a character of emoji presentation (a keycap too)
+  if not (Color or PixieIsEmojiChar(Codepoint)) or (SysFonts = nil) then
+    Exit;
+  Key := (UInt64(Ord(Color)) shl 32) or Codepoint;
+  if FFallbacks.TryGetValue(Key, F) then Exit(F);
+  if FMatcher.FFallback <> nil then
   begin
-    Result := PixiePresentationFamily(Emoji, Codepoint, Length(FNames),
-      Probe);
-    FChoices.Add(Key, Result);
+    Text := PdfUtf16(Codepoint);
+    Source := TPdfAnalysisSource.Create(Text);
+    if Succeeded(FMatcher.FFallback.MapCharacters(
+         Source, 0, Length(Text), SysFonts, nil,
+         DWWeight(FWeight), DWStyle(FItalic), DWRITE_FONT_STRETCH_NORMAL,
+         Mapped, Font, Scale)) and (Font <> nil) then
+    begin
+      F := SystemFamily(Font);
+      if Probe(F, Codepoint, C) and (C = Color) then
+        Result := F;
+    end;
   end;
+  if Result < 0 then
+  begin
+    Best := -1;
+    for I := 0 to Integer(SysFonts.GetFontFamilyCount) - 1 do
+    begin
+      if Failed(SysFonts.GetFontFamily(I, Family)) or (Family = nil) or
+         Failed(Family.GetFirstMatchingFont(DWWeight(FWeight),
+           DWRITE_FONT_STRETCH_NORMAL, DWStyle(FItalic), Font)) or
+         (Font = nil) or Failed(Font.HasCharacter(Codepoint, Exists)) or
+         not Exists then
+        Continue;
+      F := SystemFamily(Font);
+      if not Probe(F, Codepoint, C) or (C <> Color) then Continue;
+      if FCover[F] < 0 then
+      begin
+        FCoverIndex := F;
+        FCover[F] := PixieEmojiCoverage(CoverHas);
+      end;
+      Cover := FCover[F];
+      if Cover > Best then
+      begin
+        Best := Cover;
+        Result := F;
+      end;
+    end;
+  end;
+  FFallbacks.Add(Key, Result);
+end;
+
+function TPdfDWFamilies.Runs(const Text: UnicodeString): TPixieFamilyRuns;
+begin
+  Result := nil;
+  if (FCount < 1) or (Text = '') then Exit;
+  if FRuns.TryGetValue(Text, Result) then Exit;
+  Result := PixieFamilyRunsW(Text, FCount, Probe, Variation, -1,
+    Fallback);
+  if FRuns.Count >= 4096 then
+    FRuns.Clear;
+  FRuns.Add(Text, Result);
 end;
 
 procedure TPdfDWFamilies.Apply(const Text: UnicodeString;
   const Layout: IPdfDWTextLayout);
 var
-  Runs: TPixiePresentationRuns;
+  R: TPixieFamilyRuns;
   I, F, Stretch: Integer;
   Family: IPdfDWFontFamily;
   Collection: IPdfDWFontCollection;
   FamilyName: UnicodeString;
   Range: TPdfDWTextRange;
 begin
-  if (Layout = nil) or (Length(FNames) < 2) then Exit;
-  Runs := PixiePresentationRuns(Text);
-  for I := 0 to High(Runs) do
+  if Layout = nil then Exit;
+  R := Runs(Text);
+  for I := 0 to High(R) do
   begin
-    F := Choice(Runs[I].Emoji, Runs[I].Base);
-    if F <= 0 then Continue;
-    FMatcher.FindFamily(FNames[F], Family, Stretch, Collection, FamilyName);
-    Range.StartPosition := Runs[I].Start;
-    Range.Length := Runs[I].Len;
+    F := R[I].Family;
+    if (F < 0) or ((F = 0) and not R[I].SetFont) then Continue;
+    FindEntry(F, Family, Stretch, Collection, FamilyName);
+    Range.StartPosition := R[I].Start;
+    Range.Length := R[I].Len;
     Layout.SetFontCollection(Collection, Range);
     Layout.SetFontFamilyName(PWideChar(FamilyName), Range);
     Layout.SetFontStretch(Stretch, Range);
@@ -1470,14 +1718,19 @@ function TPdfDWriteMatcher.FamilyList(const Families, Name: string;
 var
   Key: string;
   Names: TPixieStringArray;
-  I: Integer;
+  I, Level: Integer;
 begin
   Key := LowerCase(Families) + #1 + LowerCase(Name) + #1 +
     IntToStr(Weight) + #1 + IntToStr(Ord(Italic));
   if FFamilyLists.TryGetValue(Key, Result) then Exit;
   if FDirty then
     UpdateCollection;
-  Result := TPdfDWFamilies.Create(Self, Weight, Italic);
+  // The colour glyphs the D2D canvas draws (TPixieFontMatcher.ColorGlyphs)
+  if FColorFonts then
+    Level := 0
+  else
+    Level := -1;
+  Result := TPdfDWFamilies.Create(Self, Weight, Italic, Level);
   Result.Add(Name);
   Names := nil;
   if Families <> '' then
@@ -1492,8 +1745,7 @@ begin
   for I := 0 to High(Names) do
     if not SameText(Names[I], Name) then
       Result.Add(Names[I]);
-  Result.Add('Segoe UI Emoji');
-  Result.Add('Segoe UI Symbol');
+  Result.AddSystem;
   FFamilyLists.Add(Key, Result);
 end;
 
@@ -1547,7 +1799,7 @@ var
   Stretch, I: Integer;
   Mapped: Cardinal;
   Source: IPdfDWTextAnalysisSource;
-  Runs: TPixiePresentationRuns;
+  Runs: TPixieFamilyRuns;
   List: TPdfDWFamilies;
 begin
   Result := False;
@@ -1560,19 +1812,19 @@ begin
   M.Variation := '';
   M.RuleSimulations := False;
   M.Ascent := 0;
-  // A character of emoji or text presentation is drawn in a family of the
-  // CSS list (TPixieD2DFamilies), whatever font the fallback would take
+  // A character is drawn in the family of the CSS list the D2D canvas
+  // gives it (TPixieD2DFamilies), whatever font the fallback would take
   if Families <> '' then
   begin
     Text := PdfUtf16(Codepoint);
     if Selector <> 0 then
       Text := Text + PdfUtf16(Selector);
-    Runs := PixiePresentationRuns(Text);
+    List := FamilyList(Families, Name, Weight, Italic);
+    Runs := List.Runs(Text);
     if (Length(Runs) > 0) and (Runs[0].Start = 0) then
     begin
-      List := FamilyList(Families, Name, Weight, Italic);
-      I := List.Choice(Runs[0].Emoji, Codepoint);
-      if I > 0 then
+      I := Runs[0].Family;
+      if (I > 0) or ((I = 0) and Runs[0].SetFont) then
         Exit(FontToMatch(List.FFonts[I], M));
     end;
   end;

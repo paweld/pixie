@@ -125,6 +125,50 @@ function PixieFamilyRuns(const Text: string; Count: Integer;
   Probe: TPixieFamilyProbe; Variation: TPixieVariationProbe = nil;
   EmojiFamily: Integer = -1;
   Fallback: TPixieFallbackProbe = nil): TPixieFamilyRuns;
+// The same for a UTF-16 text: Start and Len of the runs in UTF-16 code
+// units, counted from 0 (the canvases of DirectWrite)
+function PixieFamilyRunsW(const Text: UnicodeString; Count: Integer;
+  Probe: TPixieFamilyProbe; Variation: TPixieVariationProbe = nil;
+  EmojiFamily: Integer = -1;
+  Fallback: TPixieFallbackProbe = nil): TPixieFamilyRuns;
+
+// A character of emoji presentation or of text presentation that has an
+// emoji presentation too (UTS #51), drawn by PixiePresentationRuns
+function PixieIsEmojiChar(C: UInt32): Boolean;
+
+type
+  TPixieCharTest = function(Codepoint: UInt32): Boolean of object;
+
+// How many of the characters of PixieIsEmojiChar a font has (Has): of the
+// fonts that have a character, the one of emoji or symbols has the most
+function PixieEmojiCoverage(Has: TPixieCharTest): Integer;
+
+type
+  // What the probes of PixieFamilyRuns need to know of a font, from its
+  // tables, where the text system gives the tables but not the answers
+  // (DirectWrite): whether it has colour glyphs the canvas draws in
+  // colour, which glyphs are only colour layers it does not draw (a
+  // character of such a glyph is not in the font: the canvas would draw
+  // nothing) and its variation sequences (cmap format 14)
+  TPixieFontTables = record
+    Colr, Head, Loca: TBytes;
+    Variations: TPixieUInt32Array;  // selector, first, last
+    Bitmaps: Boolean;
+    ColorLevel: Integer;
+    // Colr, Head, Loca: the tables (empty if none; Head and Loca needed
+    // with Colr only); ABitmaps: the font has colour glyphs the canvas
+    // draws (bitmaps: CBDT, sbix, SVG); AColorLevel: the layers (COLR) the
+    // canvas draws in colour: -1 none, 0 version 0, 1 versions 0 and 1
+    procedure Init(const AColr, AHead, ALoca: TBytes; ABitmaps: Boolean;
+      AColorLevel: Integer);
+    // The variation sequences of the cmap table, for HasVariation
+    procedure ReadVariations(const Cmap: TBytes);
+    function Color: Boolean;
+    // The glyph is a base glyph of colour layers the canvas does not draw,
+    // with no outline of its own (glyf)
+    function Blank(Glyph: Cardinal): Boolean;
+    function HasVariation(Codepoint, Selector: UInt32): Boolean;
+  end;
 
 {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
 type
@@ -652,6 +696,32 @@ begin
   end;
 end;
 
+function PixieIsEmojiChar(C: UInt32): Boolean;
+begin
+  Result := InCodeRanges(C, EmojiPresentationRanges) or
+    InCodeRanges(C, EmojiTextRanges);
+end;
+
+function PixieEmojiCoverage(Has: TPixieCharTest): Integer;
+
+  procedure Count(const R: array of TPixieCodeRange);
+  var
+    I: Integer;
+    C: UInt32;
+  begin
+    for I := 0 to High(R) do
+      for C := R[I].L to R[I].H do
+        if Has(C) then
+          Inc(Result);
+  end;
+
+begin
+  Result := 0;
+  if not Assigned(Has) then Exit;
+  Count(EmojiPresentationRanges);
+  Count(EmojiTextRanges);
+end;
+
 function PixiePresentationFamily(Emoji: Boolean; Codepoint: UInt32;
   Count: Integer; Probe: TPixieFamilyProbe): Integer;
 var
@@ -677,14 +747,13 @@ begin
     ((C >= $E0020) and (C <= $E007F)) or ((C >= $E0100) and (C <= $E01EF));
 end;
 
-function PixieFamilyRuns(const Text: string; Count: Integer;
+// PixieFamilyRuns of a UTF-16 text, Start and Len in UTF-16 code units
+function FamilyRunsOfW(const W: UnicodeString; Count: Integer;
   Probe: TPixieFamilyProbe; Variation: TPixieVariationProbe;
   EmojiFamily: Integer; Fallback: TPixieFallbackProbe): TPixieFamilyRuns;
 var
-  W: UnicodeString;
-  Map: array of Integer;  // UTF-16 index (from 0) -> byte offset
   Pres: TPixiePresentationRuns;
-  N, I, B, L, P, Prev, F, CLen: Integer;
+  N, I, L, P, Prev, F, CLen: Integer;
   C, Sel: UInt32;
   Color: Boolean;
 
@@ -693,8 +762,8 @@ var
     S, E: Integer;
   begin
     if Family < 0 then Exit;
-    S := Map[S16];
-    E := Map[E16];
+    S := S16;
+    E := E16;
     if E <= S then Exit;
     if (N > 0) and (Result[N - 1].Family = Family) and
        (Result[N - 1].Emoji = Emoji) and
@@ -752,6 +821,60 @@ var
 begin
   Result := nil;
   N := 0;
+  if (Count < 1) or not Assigned(Probe) or (W = '') then Exit;
+  Pres := PixiePresentationRuns(W);
+  P := 0;
+  Prev := -1;
+  I := 0;
+  while I < Length(W) do
+  begin
+    if (P <= High(Pres)) and (Pres[P].Start = I) then
+    begin
+      F := PresentationFamily(Pres[P]);
+      Add(I, I + Pres[P].Len, F, Pres[P].Emoji, True);
+      Inc(I, Pres[P].Len);
+      Inc(P);
+      Prev := -1;
+      Continue;
+    end;
+    C := PresentationCharAt(W, I + 1, CLen);
+    if CLen < 1 then
+      CLen := 1;
+    if FamilyRunAttached(C) then
+      F := Prev
+    else
+    begin
+      F := -1;
+      if not Probe(0, C, Color) then
+      begin
+        for L := 1 to Count - 1 do
+          if Probe(L, C, Color) then
+          begin
+            F := L;
+            Break;
+          end;
+        if (F < 0) and Assigned(Fallback) and (C > $20) then
+          F := Fallback(C, False);
+      end;
+    end;
+    if F > 0 then
+      Add(I, I + CLen, F, False, False);
+    Prev := F;
+    Inc(I, CLen);
+  end;
+  SetLength(Result, N);
+end;
+
+function PixieFamilyRuns(const Text: string; Count: Integer;
+  Probe: TPixieFamilyProbe; Variation: TPixieVariationProbe;
+  EmojiFamily: Integer; Fallback: TPixieFallbackProbe): TPixieFamilyRuns;
+var
+  W: UnicodeString;
+  Map: array of Integer;  // UTF-16 index (from 0) -> byte offset
+  I, B, L, P, S: Integer;
+  C: UInt32;
+begin
+  Result := nil;
   if (Count < 1) or not Assigned(Probe) or (Text = '') then Exit;
   // UTF-16 text with the byte offset of each unit (a byte that is no
   // UTF-8 sequence is one U+FFFD)
@@ -811,50 +934,25 @@ begin
   SetLength(W, I);
   Map[I] := Length(Text);
 
-  Pres := PixiePresentationRuns(W);
-  P := 0;
-  Prev := -1;
-  I := 0;
-  while I < Length(W) do
+  Result := FamilyRunsOfW(W, Count, Probe, Variation, EmojiFamily,
+    Fallback);
+  // UTF-16 code units to bytes
+  for I := 0 to High(Result) do
   begin
-    if (P <= High(Pres)) and (Pres[P].Start = I) then
-    begin
-      F := PresentationFamily(Pres[P]);
-      Add(I, I + Pres[P].Len, F, Pres[P].Emoji, True);
-      Inc(I, Pres[P].Len);
-      Inc(P);
-      Prev := -1;
-      Continue;
-    end;
-    C := PresentationCharAt(W, I + 1, CLen);
-    if CLen < 1 then
-      CLen := 1;
-    if FamilyRunAttached(C) then
-      F := Prev
-    else
-    begin
-      F := -1;
-      if not Probe(0, C, Color) then
-      begin
-        for L := 1 to Count - 1 do
-          if Probe(L, C, Color) then
-          begin
-            F := L;
-            Break;
-          end;
-        if (F < 0) and Assigned(Fallback) and (C > $20) then
-          F := Fallback(C, False);
-      end;
-    end;
-    if F > 0 then
-      Add(I, I + CLen, F, False, False);
-    Prev := F;
-    Inc(I, CLen);
+    S := Result[I].Start;
+    Result[I].Start := Map[S];
+    Result[I].Len := Map[S + Result[I].Len] - Map[S];
   end;
-  SetLength(Result, N);
 end;
 
-{$IFDEF UNIX}
+function PixieFamilyRunsW(const Text: UnicodeString; Count: Integer;
+  Probe: TPixieFamilyProbe; Variation: TPixieVariationProbe;
+  EmojiFamily: Integer; Fallback: TPixieFallbackProbe): TPixieFamilyRuns;
+begin
+  Result := FamilyRunsOfW(Text, Count, Probe, Variation, EmojiFamily,
+    Fallback);
+end;
+
 // Big-endian values of font tables
 function TableU16(const B: TBytes; Off: Int64): Cardinal;
 begin
@@ -929,8 +1027,6 @@ begin
   end;
   SetLength(Result, Count);
 end;
-
-{$ENDIF}
 
 {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
 // fontconfig, loaded at run time
@@ -2364,6 +2460,125 @@ begin
     Inc(Pos, (Len + 3) and not 3);
   end;
   Result := True;
+end;
+
+{ TPixieFontTables }
+
+procedure TPixieFontTables.Init(const AColr, AHead, ALoca: TBytes;
+  ABitmaps: Boolean; AColorLevel: Integer);
+begin
+  Colr := AColr;
+  Head := AHead;
+  Loca := ALoca;
+  Bitmaps := ABitmaps;
+  ColorLevel := AColorLevel;
+  Variations := nil;
+end;
+
+procedure TPixieFontTables.ReadVariations(const Cmap: TBytes);
+begin
+  Variations := CmapVariations(Cmap);
+end;
+
+// The record of Glyph in a sorted array of records of Size bytes with the
+// glyph id first (COLR: base glyph records, base glyph paint records)
+function ColrHasGlyph(const B: TBytes; Off, Count, Size: Int64;
+  Glyph: Cardinal): Boolean;
+var
+  Lo, Hi, Mid: Int64;
+  G: Cardinal;
+begin
+  Result := False;
+  if (Off <= 0) or (Off + Count * Size > Length(B)) then Exit;
+  Lo := 0;
+  Hi := Count - 1;
+  while Lo <= Hi do
+  begin
+    Mid := (Lo + Hi) div 2;
+    G := TableU16(B, Off + Mid * Size);
+    if G = Glyph then Exit(True);
+    if G < Glyph then
+      Lo := Mid + 1
+    else
+      Hi := Mid - 1;
+  end;
+end;
+
+function TPixieFontTables.Color: Boolean;
+var
+  ListOff: Cardinal;
+begin
+  Result := Bitmaps;
+  if Result or (Length(Colr) < 14) or (ColorLevel < 0) then Exit;
+  // Layers of version 0 (base glyph records), of version 1 (base glyph
+  // list) if the canvas draws them
+  if TableU16(Colr, 2) > 0 then
+    Exit(True);
+  if (ColorLevel >= 1) and (TableU16(Colr, 0) >= 1) and
+     (Length(Colr) >= 18) then
+  begin
+    ListOff := TableU32(Colr, 14);
+    Result := (ListOff <> 0) and (TableU32(Colr, ListOff) > 0);
+  end;
+end;
+
+function TPixieFontTables.Blank(Glyph: Cardinal): Boolean;
+var
+  Layers, Drawn: Boolean;
+  ListOff, A, Z, Glyphs: Cardinal;
+  Short: Boolean;
+begin
+  Result := False;
+  if (Length(Colr) < 14) or (Length(Head) < 54) or (Length(Loca) = 0) then
+    Exit;
+  // A base glyph of colour layers, and whether the canvas draws them
+  Layers := ColrHasGlyph(Colr, TableU32(Colr, 4), TableU16(Colr, 2), 6,
+    Glyph);
+  Drawn := Layers and (ColorLevel >= 0);
+  if not Drawn and (TableU16(Colr, 0) >= 1) and (Length(Colr) >= 18) then
+  begin
+    ListOff := TableU32(Colr, 14);
+    if (ListOff <> 0) and ColrHasGlyph(Colr, ListOff + 4,
+      TableU32(Colr, ListOff), 6, Glyph) then
+    begin
+      Layers := True;
+      Drawn := ColorLevel >= 1;
+    end;
+  end;
+  if not Layers or Drawn then Exit;
+  // No outline: an empty entry of loca
+  Short := TableU16(Head, 50) = 0;
+  if Short then
+    Glyphs := Length(Loca) div 2
+  else
+    Glyphs := Length(Loca) div 4;
+  if Glyph + 1 >= Glyphs then Exit;
+  if Short then
+  begin
+    A := TableU16(Loca, 2 * Glyph);
+    Z := TableU16(Loca, 2 * Glyph + 2);
+  end
+  else
+  begin
+    A := TableU32(Loca, 4 * Glyph);
+    Z := TableU32(Loca, 4 * Glyph + 4);
+  end;
+  Result := Z <= A;
+end;
+
+function TPixieFontTables.HasVariation(Codepoint, Selector: UInt32): Boolean;
+var
+  I: Integer;
+begin
+  Result := False;
+  I := 0;
+  while I + 2 <= High(Variations) do
+  begin
+    if (Variations[I] = Selector) and (Codepoint >= Variations[I + 1]) and
+       (Codepoint <= Variations[I + 2]) then
+      Exit(True);
+    Inc(I, 3);
+  end;
 end;
 
 function PixieFontFamilyIsMonospace(const CssFamily: string): Boolean;
