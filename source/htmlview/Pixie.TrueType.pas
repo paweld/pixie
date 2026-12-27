@@ -4987,6 +4987,7 @@ var
   GlyfData, LocaData: TBytes;
   CmapData: TBytes;
   HeadData: TBytes;
+  PostData: TBytes;
   TableTags: array of AnsiString;
   TableDatas: array of TBytes;
   TblOff, TblLen: UInt32;
@@ -5124,7 +5125,19 @@ begin
   CopyOrigTable('maxp');
   CopyOrigTable('name');
   CopyOrigTable('OS/2');
-  CopyOrigTable('post');
+  // post: its header only, as format 3 (no glyph names). A PDF does not need
+  // the names, and those of every glyph of the font (format 2) made most of
+  // a subset (Twemoji Mozilla: 287 KB of 371 KB for one glyph)
+  if FindTable('post', TblOff, TblLen) and (TblLen >= 32) then
+  begin
+    SetLength(PostData, 32);
+    Move(FData[TblOff], PostData[0], 32);
+    PostData[0] := 0;
+    PostData[1] := 3;
+    PostData[2] := 0;
+    PostData[3] := 0;
+    AddTable('post', PostData);
+  end;
 
   SetLength(TableTags, NumTables);
   SetLength(TableDatas, NumTables);

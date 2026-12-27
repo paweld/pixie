@@ -304,7 +304,7 @@ type
       Fg: TPixieWebColor): TPixiePdfColorGlyph;
     procedure DrawColorGlyph(Font: TPixiePdfFontInfo;
       CG: TPixiePdfColorGlyph; GlyphId: UInt16; X, BaselineY: Single;
-      const Fg: TPixieWebColor);
+      const Fg: TPixieWebColor; InSpan: Boolean = False);
     procedure BuildColorGlyphs(Face: TPixiePdfFontFace);
     {$ENDIF}
     procedure FinalizeFonts;
@@ -1504,7 +1504,7 @@ begin
       if CG <> nil then
       begin
         DrawColorGlyph(F, CG, G, X + Sh.Glyphs[I].X,
-          BaselineY + Sh.Glyphs[I].Y, Color);
+          BaselineY + Sh.Glyphs[I].Y, Color, True);
         Continue;
       end;
     end;
@@ -1784,9 +1784,515 @@ begin
   BuildColorGlyphs(Face);
 end;
 
+type
+  TPdfAglName = record
+    C: Word;
+    N: AnsiString;
+  end;
+
+const
+  // The Adobe Glyph List for New Fonts (AGLFN 1.7) above ASCII, by
+  // character: the names viewers know best (aogonek, sacute, Euro...)
+  PdfAglNames: array[0..490] of TPdfAglName = (
+    (C: $00A1; N: 'exclamdown'),
+    (C: $00A2; N: 'cent'),
+    (C: $00A3; N: 'sterling'),
+    (C: $00A4; N: 'currency'),
+    (C: $00A5; N: 'yen'),
+    (C: $00A6; N: 'brokenbar'),
+    (C: $00A7; N: 'section'),
+    (C: $00A8; N: 'dieresis'),
+    (C: $00A9; N: 'copyright'),
+    (C: $00AA; N: 'ordfeminine'),
+    (C: $00AB; N: 'guillemotleft'),
+    (C: $00AC; N: 'logicalnot'),
+    (C: $00AE; N: 'registered'),
+    (C: $00AF; N: 'macron'),
+    (C: $00B0; N: 'degree'),
+    (C: $00B1; N: 'plusminus'),
+    (C: $00B4; N: 'acute'),
+    (C: $00B5; N: 'mu'),
+    (C: $00B6; N: 'paragraph'),
+    (C: $00B7; N: 'periodcentered'),
+    (C: $00B8; N: 'cedilla'),
+    (C: $00BA; N: 'ordmasculine'),
+    (C: $00BB; N: 'guillemotright'),
+    (C: $00BC; N: 'onequarter'),
+    (C: $00BD; N: 'onehalf'),
+    (C: $00BE; N: 'threequarters'),
+    (C: $00BF; N: 'questiondown'),
+    (C: $00C0; N: 'Agrave'),
+    (C: $00C1; N: 'Aacute'),
+    (C: $00C2; N: 'Acircumflex'),
+    (C: $00C3; N: 'Atilde'),
+    (C: $00C4; N: 'Adieresis'),
+    (C: $00C5; N: 'Aring'),
+    (C: $00C6; N: 'AE'),
+    (C: $00C7; N: 'Ccedilla'),
+    (C: $00C8; N: 'Egrave'),
+    (C: $00C9; N: 'Eacute'),
+    (C: $00CA; N: 'Ecircumflex'),
+    (C: $00CB; N: 'Edieresis'),
+    (C: $00CC; N: 'Igrave'),
+    (C: $00CD; N: 'Iacute'),
+    (C: $00CE; N: 'Icircumflex'),
+    (C: $00CF; N: 'Idieresis'),
+    (C: $00D0; N: 'Eth'),
+    (C: $00D1; N: 'Ntilde'),
+    (C: $00D2; N: 'Ograve'),
+    (C: $00D3; N: 'Oacute'),
+    (C: $00D4; N: 'Ocircumflex'),
+    (C: $00D5; N: 'Otilde'),
+    (C: $00D6; N: 'Odieresis'),
+    (C: $00D7; N: 'multiply'),
+    (C: $00D8; N: 'Oslash'),
+    (C: $00D9; N: 'Ugrave'),
+    (C: $00DA; N: 'Uacute'),
+    (C: $00DB; N: 'Ucircumflex'),
+    (C: $00DC; N: 'Udieresis'),
+    (C: $00DD; N: 'Yacute'),
+    (C: $00DE; N: 'Thorn'),
+    (C: $00DF; N: 'germandbls'),
+    (C: $00E0; N: 'agrave'),
+    (C: $00E1; N: 'aacute'),
+    (C: $00E2; N: 'acircumflex'),
+    (C: $00E3; N: 'atilde'),
+    (C: $00E4; N: 'adieresis'),
+    (C: $00E5; N: 'aring'),
+    (C: $00E6; N: 'ae'),
+    (C: $00E7; N: 'ccedilla'),
+    (C: $00E8; N: 'egrave'),
+    (C: $00E9; N: 'eacute'),
+    (C: $00EA; N: 'ecircumflex'),
+    (C: $00EB; N: 'edieresis'),
+    (C: $00EC; N: 'igrave'),
+    (C: $00ED; N: 'iacute'),
+    (C: $00EE; N: 'icircumflex'),
+    (C: $00EF; N: 'idieresis'),
+    (C: $00F0; N: 'eth'),
+    (C: $00F1; N: 'ntilde'),
+    (C: $00F2; N: 'ograve'),
+    (C: $00F3; N: 'oacute'),
+    (C: $00F4; N: 'ocircumflex'),
+    (C: $00F5; N: 'otilde'),
+    (C: $00F6; N: 'odieresis'),
+    (C: $00F7; N: 'divide'),
+    (C: $00F8; N: 'oslash'),
+    (C: $00F9; N: 'ugrave'),
+    (C: $00FA; N: 'uacute'),
+    (C: $00FB; N: 'ucircumflex'),
+    (C: $00FC; N: 'udieresis'),
+    (C: $00FD; N: 'yacute'),
+    (C: $00FE; N: 'thorn'),
+    (C: $00FF; N: 'ydieresis'),
+    (C: $0100; N: 'Amacron'),
+    (C: $0101; N: 'amacron'),
+    (C: $0102; N: 'Abreve'),
+    (C: $0103; N: 'abreve'),
+    (C: $0104; N: 'Aogonek'),
+    (C: $0105; N: 'aogonek'),
+    (C: $0106; N: 'Cacute'),
+    (C: $0107; N: 'cacute'),
+    (C: $0108; N: 'Ccircumflex'),
+    (C: $0109; N: 'ccircumflex'),
+    (C: $010A; N: 'Cdotaccent'),
+    (C: $010B; N: 'cdotaccent'),
+    (C: $010C; N: 'Ccaron'),
+    (C: $010D; N: 'ccaron'),
+    (C: $010E; N: 'Dcaron'),
+    (C: $010F; N: 'dcaron'),
+    (C: $0110; N: 'Dcroat'),
+    (C: $0111; N: 'dcroat'),
+    (C: $0112; N: 'Emacron'),
+    (C: $0113; N: 'emacron'),
+    (C: $0114; N: 'Ebreve'),
+    (C: $0115; N: 'ebreve'),
+    (C: $0116; N: 'Edotaccent'),
+    (C: $0117; N: 'edotaccent'),
+    (C: $0118; N: 'Eogonek'),
+    (C: $0119; N: 'eogonek'),
+    (C: $011A; N: 'Ecaron'),
+    (C: $011B; N: 'ecaron'),
+    (C: $011C; N: 'Gcircumflex'),
+    (C: $011D; N: 'gcircumflex'),
+    (C: $011E; N: 'Gbreve'),
+    (C: $011F; N: 'gbreve'),
+    (C: $0120; N: 'Gdotaccent'),
+    (C: $0121; N: 'gdotaccent'),
+    (C: $0124; N: 'Hcircumflex'),
+    (C: $0125; N: 'hcircumflex'),
+    (C: $0126; N: 'Hbar'),
+    (C: $0127; N: 'hbar'),
+    (C: $0128; N: 'Itilde'),
+    (C: $0129; N: 'itilde'),
+    (C: $012A; N: 'Imacron'),
+    (C: $012B; N: 'imacron'),
+    (C: $012C; N: 'Ibreve'),
+    (C: $012D; N: 'ibreve'),
+    (C: $012E; N: 'Iogonek'),
+    (C: $012F; N: 'iogonek'),
+    (C: $0130; N: 'Idotaccent'),
+    (C: $0131; N: 'dotlessi'),
+    (C: $0132; N: 'IJ'),
+    (C: $0133; N: 'ij'),
+    (C: $0134; N: 'Jcircumflex'),
+    (C: $0135; N: 'jcircumflex'),
+    (C: $0138; N: 'kgreenlandic'),
+    (C: $0139; N: 'Lacute'),
+    (C: $013A; N: 'lacute'),
+    (C: $013D; N: 'Lcaron'),
+    (C: $013E; N: 'lcaron'),
+    (C: $013F; N: 'Ldot'),
+    (C: $0140; N: 'ldot'),
+    (C: $0141; N: 'Lslash'),
+    (C: $0142; N: 'lslash'),
+    (C: $0143; N: 'Nacute'),
+    (C: $0144; N: 'nacute'),
+    (C: $0147; N: 'Ncaron'),
+    (C: $0148; N: 'ncaron'),
+    (C: $0149; N: 'napostrophe'),
+    (C: $014A; N: 'Eng'),
+    (C: $014B; N: 'eng'),
+    (C: $014C; N: 'Omacron'),
+    (C: $014D; N: 'omacron'),
+    (C: $014E; N: 'Obreve'),
+    (C: $014F; N: 'obreve'),
+    (C: $0150; N: 'Ohungarumlaut'),
+    (C: $0151; N: 'ohungarumlaut'),
+    (C: $0152; N: 'OE'),
+    (C: $0153; N: 'oe'),
+    (C: $0154; N: 'Racute'),
+    (C: $0155; N: 'racute'),
+    (C: $0158; N: 'Rcaron'),
+    (C: $0159; N: 'rcaron'),
+    (C: $015A; N: 'Sacute'),
+    (C: $015B; N: 'sacute'),
+    (C: $015C; N: 'Scircumflex'),
+    (C: $015D; N: 'scircumflex'),
+    (C: $015E; N: 'Scedilla'),
+    (C: $015F; N: 'scedilla'),
+    (C: $0160; N: 'Scaron'),
+    (C: $0161; N: 'scaron'),
+    (C: $0164; N: 'Tcaron'),
+    (C: $0165; N: 'tcaron'),
+    (C: $0166; N: 'Tbar'),
+    (C: $0167; N: 'tbar'),
+    (C: $0168; N: 'Utilde'),
+    (C: $0169; N: 'utilde'),
+    (C: $016A; N: 'Umacron'),
+    (C: $016B; N: 'umacron'),
+    (C: $016C; N: 'Ubreve'),
+    (C: $016D; N: 'ubreve'),
+    (C: $016E; N: 'Uring'),
+    (C: $016F; N: 'uring'),
+    (C: $0170; N: 'Uhungarumlaut'),
+    (C: $0171; N: 'uhungarumlaut'),
+    (C: $0172; N: 'Uogonek'),
+    (C: $0173; N: 'uogonek'),
+    (C: $0174; N: 'Wcircumflex'),
+    (C: $0175; N: 'wcircumflex'),
+    (C: $0176; N: 'Ycircumflex'),
+    (C: $0177; N: 'ycircumflex'),
+    (C: $0178; N: 'Ydieresis'),
+    (C: $0179; N: 'Zacute'),
+    (C: $017A; N: 'zacute'),
+    (C: $017B; N: 'Zdotaccent'),
+    (C: $017C; N: 'zdotaccent'),
+    (C: $017D; N: 'Zcaron'),
+    (C: $017E; N: 'zcaron'),
+    (C: $017F; N: 'longs'),
+    (C: $0192; N: 'florin'),
+    (C: $01A0; N: 'Ohorn'),
+    (C: $01A1; N: 'ohorn'),
+    (C: $01AF; N: 'Uhorn'),
+    (C: $01B0; N: 'uhorn'),
+    (C: $01E6; N: 'Gcaron'),
+    (C: $01E7; N: 'gcaron'),
+    (C: $01FA; N: 'Aringacute'),
+    (C: $01FB; N: 'aringacute'),
+    (C: $01FC; N: 'AEacute'),
+    (C: $01FD; N: 'aeacute'),
+    (C: $01FE; N: 'Oslashacute'),
+    (C: $01FF; N: 'oslashacute'),
+    (C: $02C6; N: 'circumflex'),
+    (C: $02C7; N: 'caron'),
+    (C: $02D8; N: 'breve'),
+    (C: $02D9; N: 'dotaccent'),
+    (C: $02DA; N: 'ring'),
+    (C: $02DB; N: 'ogonek'),
+    (C: $02DC; N: 'tilde'),
+    (C: $02DD; N: 'hungarumlaut'),
+    (C: $0300; N: 'gravecomb'),
+    (C: $0301; N: 'acutecomb'),
+    (C: $0303; N: 'tildecomb'),
+    (C: $0309; N: 'hookabovecomb'),
+    (C: $0323; N: 'dotbelowcomb'),
+    (C: $0384; N: 'tonos'),
+    (C: $0385; N: 'dieresistonos'),
+    (C: $0386; N: 'Alphatonos'),
+    (C: $0387; N: 'anoteleia'),
+    (C: $0388; N: 'Epsilontonos'),
+    (C: $0389; N: 'Etatonos'),
+    (C: $038A; N: 'Iotatonos'),
+    (C: $038C; N: 'Omicrontonos'),
+    (C: $038E; N: 'Upsilontonos'),
+    (C: $038F; N: 'Omegatonos'),
+    (C: $0390; N: 'iotadieresistonos'),
+    (C: $0391; N: 'Alpha'),
+    (C: $0392; N: 'Beta'),
+    (C: $0393; N: 'Gamma'),
+    (C: $0395; N: 'Epsilon'),
+    (C: $0396; N: 'Zeta'),
+    (C: $0397; N: 'Eta'),
+    (C: $0398; N: 'Theta'),
+    (C: $0399; N: 'Iota'),
+    (C: $039A; N: 'Kappa'),
+    (C: $039B; N: 'Lambda'),
+    (C: $039C; N: 'Mu'),
+    (C: $039D; N: 'Nu'),
+    (C: $039E; N: 'Xi'),
+    (C: $039F; N: 'Omicron'),
+    (C: $03A0; N: 'Pi'),
+    (C: $03A1; N: 'Rho'),
+    (C: $03A3; N: 'Sigma'),
+    (C: $03A4; N: 'Tau'),
+    (C: $03A5; N: 'Upsilon'),
+    (C: $03A6; N: 'Phi'),
+    (C: $03A7; N: 'Chi'),
+    (C: $03A8; N: 'Psi'),
+    (C: $03AA; N: 'Iotadieresis'),
+    (C: $03AB; N: 'Upsilondieresis'),
+    (C: $03AC; N: 'alphatonos'),
+    (C: $03AD; N: 'epsilontonos'),
+    (C: $03AE; N: 'etatonos'),
+    (C: $03AF; N: 'iotatonos'),
+    (C: $03B0; N: 'upsilondieresistonos'),
+    (C: $03B1; N: 'alpha'),
+    (C: $03B2; N: 'beta'),
+    (C: $03B3; N: 'gamma'),
+    (C: $03B4; N: 'delta'),
+    (C: $03B5; N: 'epsilon'),
+    (C: $03B6; N: 'zeta'),
+    (C: $03B7; N: 'eta'),
+    (C: $03B8; N: 'theta'),
+    (C: $03B9; N: 'iota'),
+    (C: $03BA; N: 'kappa'),
+    (C: $03BB; N: 'lambda'),
+    (C: $03BD; N: 'nu'),
+    (C: $03BE; N: 'xi'),
+    (C: $03BF; N: 'omicron'),
+    (C: $03C0; N: 'pi'),
+    (C: $03C1; N: 'rho'),
+    (C: $03C2; N: 'sigma1'),
+    (C: $03C3; N: 'sigma'),
+    (C: $03C4; N: 'tau'),
+    (C: $03C5; N: 'upsilon'),
+    (C: $03C6; N: 'phi'),
+    (C: $03C7; N: 'chi'),
+    (C: $03C8; N: 'psi'),
+    (C: $03C9; N: 'omega'),
+    (C: $03CA; N: 'iotadieresis'),
+    (C: $03CB; N: 'upsilondieresis'),
+    (C: $03CC; N: 'omicrontonos'),
+    (C: $03CD; N: 'upsilontonos'),
+    (C: $03CE; N: 'omegatonos'),
+    (C: $03D1; N: 'theta1'),
+    (C: $03D2; N: 'Upsilon1'),
+    (C: $03D5; N: 'phi1'),
+    (C: $03D6; N: 'omega1'),
+    (C: $1E80; N: 'Wgrave'),
+    (C: $1E81; N: 'wgrave'),
+    (C: $1E82; N: 'Wacute'),
+    (C: $1E83; N: 'wacute'),
+    (C: $1E84; N: 'Wdieresis'),
+    (C: $1E85; N: 'wdieresis'),
+    (C: $1EF2; N: 'Ygrave'),
+    (C: $1EF3; N: 'ygrave'),
+    (C: $2012; N: 'figuredash'),
+    (C: $2013; N: 'endash'),
+    (C: $2014; N: 'emdash'),
+    (C: $2017; N: 'underscoredbl'),
+    (C: $2018; N: 'quoteleft'),
+    (C: $2019; N: 'quoteright'),
+    (C: $201A; N: 'quotesinglbase'),
+    (C: $201B; N: 'quotereversed'),
+    (C: $201C; N: 'quotedblleft'),
+    (C: $201D; N: 'quotedblright'),
+    (C: $201E; N: 'quotedblbase'),
+    (C: $2020; N: 'dagger'),
+    (C: $2021; N: 'daggerdbl'),
+    (C: $2022; N: 'bullet'),
+    (C: $2024; N: 'onedotenleader'),
+    (C: $2025; N: 'twodotenleader'),
+    (C: $2026; N: 'ellipsis'),
+    (C: $2030; N: 'perthousand'),
+    (C: $2032; N: 'minute'),
+    (C: $2033; N: 'second'),
+    (C: $2039; N: 'guilsinglleft'),
+    (C: $203A; N: 'guilsinglright'),
+    (C: $203C; N: 'exclamdbl'),
+    (C: $2044; N: 'fraction'),
+    (C: $20A1; N: 'colonmonetary'),
+    (C: $20A3; N: 'franc'),
+    (C: $20A4; N: 'lira'),
+    (C: $20A7; N: 'peseta'),
+    (C: $20AB; N: 'dong'),
+    (C: $20AC; N: 'Euro'),
+    (C: $2111; N: 'Ifraktur'),
+    (C: $2118; N: 'weierstrass'),
+    (C: $211C; N: 'Rfraktur'),
+    (C: $211E; N: 'prescription'),
+    (C: $2122; N: 'trademark'),
+    (C: $2126; N: 'Omega'),
+    (C: $212E; N: 'estimated'),
+    (C: $2135; N: 'aleph'),
+    (C: $2153; N: 'onethird'),
+    (C: $2154; N: 'twothirds'),
+    (C: $215B; N: 'oneeighth'),
+    (C: $215C; N: 'threeeighths'),
+    (C: $215D; N: 'fiveeighths'),
+    (C: $215E; N: 'seveneighths'),
+    (C: $2190; N: 'arrowleft'),
+    (C: $2191; N: 'arrowup'),
+    (C: $2192; N: 'arrowright'),
+    (C: $2193; N: 'arrowdown'),
+    (C: $2194; N: 'arrowboth'),
+    (C: $2195; N: 'arrowupdn'),
+    (C: $21A8; N: 'arrowupdnbse'),
+    (C: $21B5; N: 'carriagereturn'),
+    (C: $21D0; N: 'arrowdblleft'),
+    (C: $21D1; N: 'arrowdblup'),
+    (C: $21D2; N: 'arrowdblright'),
+    (C: $21D3; N: 'arrowdbldown'),
+    (C: $21D4; N: 'arrowdblboth'),
+    (C: $2200; N: 'universal'),
+    (C: $2202; N: 'partialdiff'),
+    (C: $2203; N: 'existential'),
+    (C: $2205; N: 'emptyset'),
+    (C: $2206; N: 'Delta'),
+    (C: $2207; N: 'gradient'),
+    (C: $2208; N: 'element'),
+    (C: $2209; N: 'notelement'),
+    (C: $220B; N: 'suchthat'),
+    (C: $220F; N: 'product'),
+    (C: $2211; N: 'summation'),
+    (C: $2212; N: 'minus'),
+    (C: $2217; N: 'asteriskmath'),
+    (C: $221A; N: 'radical'),
+    (C: $221D; N: 'proportional'),
+    (C: $221E; N: 'infinity'),
+    (C: $221F; N: 'orthogonal'),
+    (C: $2220; N: 'angle'),
+    (C: $2227; N: 'logicaland'),
+    (C: $2228; N: 'logicalor'),
+    (C: $2229; N: 'intersection'),
+    (C: $222A; N: 'union'),
+    (C: $222B; N: 'integral'),
+    (C: $2234; N: 'therefore'),
+    (C: $223C; N: 'similar'),
+    (C: $2245; N: 'congruent'),
+    (C: $2248; N: 'approxequal'),
+    (C: $2260; N: 'notequal'),
+    (C: $2261; N: 'equivalence'),
+    (C: $2264; N: 'lessequal'),
+    (C: $2265; N: 'greaterequal'),
+    (C: $2282; N: 'propersubset'),
+    (C: $2283; N: 'propersuperset'),
+    (C: $2284; N: 'notsubset'),
+    (C: $2286; N: 'reflexsubset'),
+    (C: $2287; N: 'reflexsuperset'),
+    (C: $2295; N: 'circleplus'),
+    (C: $2297; N: 'circlemultiply'),
+    (C: $22A5; N: 'perpendicular'),
+    (C: $22C5; N: 'dotmath'),
+    (C: $2302; N: 'house'),
+    (C: $2310; N: 'revlogicalnot'),
+    (C: $2320; N: 'integraltp'),
+    (C: $2321; N: 'integralbt'),
+    (C: $2329; N: 'angleleft'),
+    (C: $232A; N: 'angleright'),
+    (C: $2500; N: 'SF100000'),
+    (C: $2502; N: 'SF110000'),
+    (C: $250C; N: 'SF010000'),
+    (C: $2510; N: 'SF030000'),
+    (C: $2514; N: 'SF020000'),
+    (C: $2518; N: 'SF040000'),
+    (C: $251C; N: 'SF080000'),
+    (C: $2524; N: 'SF090000'),
+    (C: $252C; N: 'SF060000'),
+    (C: $2534; N: 'SF070000'),
+    (C: $253C; N: 'SF050000'),
+    (C: $2550; N: 'SF430000'),
+    (C: $2551; N: 'SF240000'),
+    (C: $2552; N: 'SF510000'),
+    (C: $2553; N: 'SF520000'),
+    (C: $2554; N: 'SF390000'),
+    (C: $2555; N: 'SF220000'),
+    (C: $2556; N: 'SF210000'),
+    (C: $2557; N: 'SF250000'),
+    (C: $2558; N: 'SF500000'),
+    (C: $2559; N: 'SF490000'),
+    (C: $255A; N: 'SF380000'),
+    (C: $255B; N: 'SF280000'),
+    (C: $255C; N: 'SF270000'),
+    (C: $255D; N: 'SF260000'),
+    (C: $255E; N: 'SF360000'),
+    (C: $255F; N: 'SF370000'),
+    (C: $2560; N: 'SF420000'),
+    (C: $2561; N: 'SF190000'),
+    (C: $2562; N: 'SF200000'),
+    (C: $2563; N: 'SF230000'),
+    (C: $2564; N: 'SF470000'),
+    (C: $2565; N: 'SF480000'),
+    (C: $2566; N: 'SF410000'),
+    (C: $2567; N: 'SF450000'),
+    (C: $2568; N: 'SF460000'),
+    (C: $2569; N: 'SF400000'),
+    (C: $256A; N: 'SF540000'),
+    (C: $256B; N: 'SF530000'),
+    (C: $256C; N: 'SF440000'),
+    (C: $2580; N: 'upblock'),
+    (C: $2584; N: 'dnblock'),
+    (C: $2588; N: 'block'),
+    (C: $258C; N: 'lfblock'),
+    (C: $2590; N: 'rtblock'),
+    (C: $2591; N: 'ltshade'),
+    (C: $2592; N: 'shade'),
+    (C: $2593; N: 'dkshade'),
+    (C: $25A0; N: 'filledbox'),
+    (C: $25A1; N: 'H22073'),
+    (C: $25AA; N: 'H18543'),
+    (C: $25AB; N: 'H18551'),
+    (C: $25AC; N: 'filledrect'),
+    (C: $25B2; N: 'triagup'),
+    (C: $25BA; N: 'triagrt'),
+    (C: $25BC; N: 'triagdn'),
+    (C: $25C4; N: 'triaglf'),
+    (C: $25CA; N: 'lozenge'),
+    (C: $25CB; N: 'circle'),
+    (C: $25CF; N: 'H18533'),
+    (C: $25D8; N: 'invbullet'),
+    (C: $25D9; N: 'invcircle'),
+    (C: $25E6; N: 'openbullet'),
+    (C: $263A; N: 'smileface'),
+    (C: $263B; N: 'invsmileface'),
+    (C: $263C; N: 'sun'),
+    (C: $2640; N: 'female'),
+    (C: $2642; N: 'male'),
+    (C: $2660; N: 'spade'),
+    (C: $2663; N: 'club'),
+    (C: $2665; N: 'heart'),
+    (C: $2666; N: 'diamond'),
+    (C: $266A; N: 'musicalnote'),
+    (C: $266B; N: 'musicalnotedbl')
+  );
+
 // Glyph name of a character for the /Differences encoding of a not embedded
-// font: the standard name for ASCII, uniXXXX (or uXXXXX) for the rest, which
-// viewers map back to Unicode to find the glyph in the installed font
+// font: the standard name (ASCII and the Adobe Glyph List for New Fonts),
+// uniXXXX (or uXXXXX) for the rest, which viewers map back to Unicode to
+// find the glyph in the installed font. MuPDF (SumatraPDF) finds a glyph of
+// its substitute fonts by the standard name only: with uniXXXX for the
+// letters of Latin-1 and Latin Extended-A they were left out
 function PdfGlyphName(Cp: UInt32): AnsiString;
 const
   AsciiNames: array[32..126] of AnsiString = (
@@ -1802,10 +2308,24 @@ const
     'a', 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j', 'k', 'l', 'm',
     'n', 'o', 'p', 'q', 'r', 's', 't', 'u', 'v', 'w', 'x', 'y', 'z',
     'braceleft', 'bar', 'braceright', 'asciitilde');
+var
+  Lo, Hi, Mid: Integer;
 begin
   if (Cp >= 32) and (Cp <= 126) then
-    Result := AsciiNames[Cp]
-  else if Cp <= $FFFF then
+    Exit(AsciiNames[Cp]);
+  Lo := Low(PdfAglNames);
+  Hi := High(PdfAglNames);
+  while Lo <= Hi do
+  begin
+    Mid := (Lo + Hi) div 2;
+    if PdfAglNames[Mid].C = Cp then
+      Exit(PdfAglNames[Mid].N)
+    else if PdfAglNames[Mid].C < Cp then
+      Lo := Mid + 1
+    else
+      Hi := Mid - 1;
+  end;
+  if Cp <= $FFFF then
     Result := 'uni' + AnsiString(IntToHex(Cp, 4))
   else
     Result := 'u' + AnsiString(IntToHex(Cp, 5));
@@ -2905,7 +3425,11 @@ begin
 
   Metrics.SubShift := Metrics.Ascent * 0.25;
   Metrics.SuperShift := Metrics.Ascent * 0.35;
-  Metrics.DrawSpaces := False;
+  // The spaces between words are drawn, as by the canvases of the view:
+  // glyphs of no ink that give the text of the PDF its spaces. Without them
+  // viewers guessed the spaces from the gaps, and MuPDF (SumatraPDF) found
+  // none after an emoji
+  Metrics.DrawSpaces := True;
 
   Info.Metrics := Metrics;
 
@@ -4036,9 +4560,12 @@ end;
 // colour of the text as fill colour. The text of the glyph is the glyph
 // itself, drawn invisible (as the text of scans): the glyphs of the layers
 // have no text (an empty ActualText).
+// InSpan: drawn in a span whose ActualText is the text of the glyph, which
+// covers its layers too. A span of no text in it made MuPDF (SumatraPDF)
+// repeat the ends of the text of an emoji sequence of more glyphs
 procedure TPixiePdfCanvas.DrawColorGlyph(Font: TPixiePdfFontInfo;
   CG: TPixiePdfColorGlyph; GlyphId: UInt16; X, BaselineY: Single;
-  const Fg: TPixieWebColor);
+  const Fg: TPixieWebColor; InSpan: Boolean);
 var
   K, Skew: Single;
 begin
@@ -4055,13 +4582,15 @@ begin
   else
     EmitLn(PdfFloat(PxToPt(X)) + ' ' + PdfFloat(PxToY(BaselineY)) + ' Td');
   EmitLn('<' + AnsiString(IntToHex(GlyphId, 4)) + '> Tj ET Q');
-  EmitLn('/Span << /ActualText <FEFF> >> BDC');
+  if not InSpan then
+    EmitLn('/Span << /ActualText <FEFF> >> BDC');
   EmitLn('q ' + PdfFloat(Fg.Red / 255) + ' ' + PdfFloat(Fg.Green / 255) +
     ' ' + PdfFloat(Fg.Blue / 255) + ' rg ' + PdfFloat(K) + ' 0 ' +
     PdfFloat(Skew) + ' ' + PdfFloat(K) + ' ' + PdfFloat(PxToPt(X)) + ' ' +
     PdfFloat(PxToY(BaselineY)) + ' cm /' +
     TPixiePdfImageInfo(CG.Info).PdfName + ' Do Q');
-  EmitLn('EMC');
+  if not InSpan then
+    EmitLn('EMC');
 end;
 
 // The resources of the forms of the colour glyphs of a face, once its font
@@ -4189,6 +4718,8 @@ var
   Sh: TPixiePdfShaped;
   Other: Boolean;
   LayoutBaseline: Single;
+  VsEnd: Integer;
+  VsSpan: Boolean;
 begin
   if Handle = 0 then Exit;
   // Off the page (only where no matrix moved the coordinates)
@@ -4329,22 +4860,44 @@ begin
       if HexStr = '' then
         RunStartX := CurX;
     end;
+    CG := nil;
+    if CurFont.Face.Colr then
+      CG := ColorGlyph(CurFont, GlyphId, Color);
+    // A character with variation selectors (U+FE0F, U+FE0E): its glyph
+    // stands for the character only in the ToUnicode map, so it gets the
+    // whole text as ActualText, in a span of its own, as copying from the
+    // view gives it. Not a glyph without an outline in a run of glyf
+    // outlines (base glyphs of some colour fonts the view does not draw in
+    // colour): PDFium leaves the text of an empty box out of the page and
+    // reads it only in the run of its neighbours
+    VsEnd := I;
+    while (VsEnd <= Len) and IsVariationSelector(PeekUtf8Char(Text, VsEnd)) do
+      ReadUtf8Char(Text, VsEnd);
+    VsSpan := (VsEnd > I) and ((CG <> nil) or CurFont.Face.Bitmaps or
+      CurFont.TtFont.HasCffOutlines or
+      CurFont.TtFont.HasGlyphOutline(GlyphId));
+    if VsSpan then
+    begin
+      FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
+      HexStr := '';
+      RunStartX := CurX;
+      EmitLn('/Span << /ActualText <FEFF' +
+        PdfUtf16Hex(Copy(Text, Start, VsEnd - Start)) + '> >> BDC');
+    end;
     GlyphW := CurFont.TtFont.GetGlyphWidth(GlyphId) *
       (CurFont.FontSize / CurFont.TtFont.UnitsPerEm);
     // A colour glyph: drawn by itself, the run goes on after it
-    if CurFont.Face.Colr then
+    if CG <> nil then
     begin
-      CG := ColorGlyph(CurFont, GlyphId, Color);
-      if CG <> nil then
-      begin
-        FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
-        HexStr := '';
-        DrawColorGlyph(CurFont, CG, GlyphId, CurX, TextY, Color);
-        CurX := CurX + GlyphW;
-        RunStartX := CurX;
-        Cancel := 0;
-        Continue;
-      end;
+      FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
+      HexStr := '';
+      DrawColorGlyph(CurFont, CG, GlyphId, CurX, TextY, Color, VsSpan);
+      if VsSpan then
+        EmitLn('EMC');
+      CurX := CurX + GlyphW;
+      RunStartX := CurX;
+      Cancel := 0;
+      Continue;
     end;
     if not FaceEmbedded(CurFont.Face) or CurFont.Face.Bitmaps then
     begin
@@ -4376,6 +4929,13 @@ begin
         CurX := CurX + CurFont.BoldAdvance
       else
         Cancel := CurFont.BoldAdvance / CurFont.FontSize * 1000;
+    end;
+    if VsSpan then
+    begin
+      FlushRun(CurFont, CurPage, HexStr, RunStartX, TextY);
+      HexStr := '';
+      RunStartX := CurX;
+      EmitLn('EMC');
     end;
   end;
 
