@@ -168,10 +168,6 @@ const
     '  display: table;' +
     '  border-collapse: separate;' +
     '  border-spacing: 2px;' +
-    '  border-top-color:gray;' +
-    '  border-left-color:gray;' +
-    '  border-bottom-color:black;' +
-    '  border-right-color:black;' +
     '}' +
 
     'tbody {' +

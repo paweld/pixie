@@ -1328,11 +1328,35 @@ begin
   end;
 end;
 
+// The canvases draw inset, outset, groove and ridge as solid sides: they
+// get the colours a browser gives them here, groove and ridge in two halves
 procedure TPixieNativeContainer.DrawBorders(Hdc: PtrUInt;
   const Borders: TPixieBorders; const DrawPos: TPixiePosition;
   IsRoot: Boolean);
+var
+  B, Inner: TPixieBorders;
+  Outer: TPixieMargins;
 begin
-  FCanvas.DrawBorders(Borders, DrawPos, IsRoot);
+  if not Borders.Has3DStyle then
+  begin
+    FCanvas.DrawBorders(Borders, DrawPos, IsRoot);
+    Exit;
+  end;
+  B := Borders;
+  if B.SplitGrooveRidge(Inner, Outer) then
+  begin
+    B.ResolveOutsetInset;
+    FCanvas.DrawBorders(B, DrawPos, IsRoot);
+    Inner.ResolveOutsetInset;
+    FCanvas.DrawBorders(Inner, TPixiePosition.Create(DrawPos.X + Outer.Left,
+      DrawPos.Y + Outer.Top, DrawPos.Width - Outer.Width,
+      DrawPos.Height - Outer.Height), IsRoot);
+  end
+  else
+  begin
+    B.ResolveOutsetInset;
+    FCanvas.DrawBorders(B, DrawPos, IsRoot);
+  end;
 end;
 
 // ---------------------------------------------------------------------------

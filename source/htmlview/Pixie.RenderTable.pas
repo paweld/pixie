@@ -1258,6 +1258,7 @@ var
   procedure DrawSegment(const B: TPixieBorder; Vertical: Boolean);
   var
     R, Bt: TPixiePixel;
+    Side: TPixieBorder;
   begin
     if B.Style in [bsDotted, bsDashed, bsDouble] then
     begin
@@ -1268,11 +1269,19 @@ var
       Box.Width := R - Box.X;
       Box.Height := Bt - Box.Y;
     end;
+    // Between collapsed cells inset is drawn as ridge and outset as groove
+    // (CSS 2.1, 17.6.2), as browsers do: the two halves of a line come in the
+    // same order whatever side of a cell it is
+    Side := B;
+    if Side.Style = bsInset then
+      Side.Style := bsRidge
+    else if Side.Style = bsOutset then
+      Side.Style := bsGroove;
     Borders.Init;
     if Vertical then
-      Borders.Left := B
+      Borders.Left := Side
     else
-      Borders.Top := B;
+      Borders.Top := Side;
     if (Clip = nil) or Box.DoesIntersect(Clip^) then
       Cont.DrawBorders(Hdc, Borders, Box, False);
   end;

@@ -80,8 +80,24 @@ type
       AColor: TPixieWebColor);
     procedure InitFromCss(const CssBorders: TPixieCssBorders);
     function IsVisible: Boolean;
+    // True if a side is inset, outset, groove or ridge
+    function Has3DStyle: Boolean;
+    // Inset and outset sides become solid sides in the colours of
+    // PixieBorder3DColor
     procedure ResolveOutsetInset;
+    // Groove and ridge sides are drawn in two halves: Self keeps the outer
+    // half (as inset or outset, in the whole width), Inner gets the inner
+    // half, to draw in the box made smaller by Outer. A side under 2px is
+    // solid. False if no side is groove or ridge
+    function SplitGrooveRidge(out Inner: TPixieBorders;
+      out Outer: TPixieMargins): Boolean;
   end;
+
+// Colour of a side of an inset, outset, groove or ridge border, as Chrome
+// gives it: Darken for the shadowed side (top and left of inset, bottom and
+// right of outset)
+function PixieBorder3DColor(const C: TPixieWebColor;
+  Darken: Boolean): TPixieWebColor;
 
 implementation
 
@@ -272,37 +288,137 @@ begin
             (Top.Width <> 0) or (Bottom.Width <> 0);
 end;
 
+function TPixieBorders.Has3DStyle: Boolean;
+const
+  Styles3D = [bsInset, bsOutset, bsGroove, bsRidge];
+begin
+  Result := (Top.Style in Styles3D) or (Left.Style in Styles3D) or
+            (Bottom.Style in Styles3D) or (Right.Style in Styles3D);
+end;
+
 procedure TPixieBorders.ResolveOutsetInset;
 
-  procedure ResolveSide(var Side: TPixieBorder; UseDark: Boolean);
-  var
-    C: TPixieWebColor;
+  procedure ResolveSide(var Side: TPixieBorder; TopLeft: Boolean);
   begin
-    C := Side.Color;
+    if not (Side.Style in [bsInset, bsOutset]) then Exit;
+    Side.Color := PixieBorder3DColor(Side.Color,
+      TopLeft = (Side.Style = bsInset));
     Side.Style := bsSolid;
-    if UseDark then
-      Side.Color := TPixieWebColor.Create(C.Red div 2, C.Green div 2, C.Blue div 2, C.Alpha)
-    else
-      Side.Color := TPixieWebColor.Create(
-        C.Red + (255 - C.Red) div 2, C.Green + (255 - C.Green) div 2,
-        C.Blue + (255 - C.Blue) div 2, C.Alpha);
   end;
 
 begin
-  if not (Top.Style in [bsOutset, bsInset]) and
-     not (Left.Style in [bsOutset, bsInset]) and
-     not (Bottom.Style in [bsOutset, bsInset]) and
-     not (Right.Style in [bsOutset, bsInset]) then
-    Exit;
-  // Outset: light top/left, dark bottom/right. Inset: opposite.
-  if Top.Style in [bsOutset, bsInset] then
-    ResolveSide(Top, Top.Style = bsInset);
-  if Left.Style in [bsOutset, bsInset] then
-    ResolveSide(Left, Left.Style = bsInset);
-  if Bottom.Style in [bsOutset, bsInset] then
-    ResolveSide(Bottom, Bottom.Style = bsOutset);
-  if Right.Style in [bsOutset, bsInset] then
-    ResolveSide(Right, Right.Style = bsOutset);
+  ResolveSide(Top, True);
+  ResolveSide(Left, True);
+  ResolveSide(Bottom, False);
+  ResolveSide(Right, False);
+end;
+
+function TPixieBorders.SplitGrooveRidge(out Inner: TPixieBorders;
+  out Outer: TPixieMargins): Boolean;
+var
+  Found: Boolean;
+
+  // Chrome gives the outer half the larger part of a whole number of pixels
+  function InnerHalf(W: TPixiePixel): TPixiePixel;
+  begin
+    if Frac(W) = 0 then
+      Result := Trunc(W) div 2
+    else
+      Result := W / 2;
+  end;
+
+  procedure SplitSide(var Side, InSide: TPixieBorder; out OuterW: TPixiePixel);
+  begin
+    InSide.Init;
+    OuterW := Side.Width - InnerHalf(Side.Width);
+    if not (Side.Style in [bsGroove, bsRidge]) then Exit;
+    if Side.Width < 2 then
+    begin
+      Side.Style := bsSolid;
+      Exit;
+    end;
+    Found := True;
+    InSide.Width := InnerHalf(Side.Width);
+    InSide.Color := Side.Color;
+    if Side.Style = bsGroove then
+    begin
+      Side.Style := bsInset;
+      InSide.Style := bsOutset;
+    end
+    else
+    begin
+      Side.Style := bsOutset;
+      InSide.Style := bsInset;
+    end;
+  end;
+
+begin
+  Found := False;
+  Inner.Init;
+  Outer.Init;
+  SplitSide(Top, Inner.Top, Outer.Top);
+  SplitSide(Left, Inner.Left, Outer.Left);
+  SplitSide(Bottom, Inner.Bottom, Outer.Bottom);
+  SplitSide(Right, Inner.Right, Outer.Right);
+  Inner.Radius := Radius;
+  Inner.Radius.SubMargins(Outer);
+  Result := Found;
+end;
+
+// Chrome's Color::Light and Color::Dark: channels scaled so that the largest
+// one goes up or down by a third
+function LightColor(const C: TPixieWebColor): TPixieWebColor;
+var
+  V, M: Single;
+begin
+  V := Max(C.Red, Max(C.Green, C.Blue)) / 255;
+  if V = 0 then
+    Exit(TPixieWebColor.Create(84, 84, 84, C.Alpha));
+  M := Min(1, V + 0.33) / V;
+  Result := TPixieWebColor.Create(Trunc(C.Red / 255 * M * 255.99998),
+    Trunc(C.Green / 255 * M * 255.99998), Trunc(C.Blue / 255 * M * 255.99998),
+    C.Alpha);
+end;
+
+function DarkColor(const C: TPixieWebColor): TPixieWebColor;
+var
+  V, M: Single;
+begin
+  if (C.Red = 255) and (C.Green = 255) and (C.Blue = 255) and
+     (C.Alpha = 255) then
+    Exit(TPixieWebColor.Create(171, 171, 171));
+  V := Max(C.Red, Max(C.Green, C.Blue)) / 255;
+  if V = 0 then
+    M := 0
+  else
+    M := Max(0, (V - 0.33) / V);
+  Result := TPixieWebColor.Create(Trunc(C.Red / 255 * M * 255.99998),
+    Trunc(C.Green / 255 * M * 255.99998), Trunc(C.Blue / 255 * M * 255.99998),
+    C.Alpha);
+end;
+
+function PixieBorder3DColor(const C: TPixieWebColor;
+  Darken: Boolean): TPixieWebColor;
+const
+  BaseDarkLuminance = 0.014443844;  // rgb(32, 32, 32)
+  BaseLightLuminance = 0.83077;     // rgb(235, 235, 235)
+var
+  L: Single;
+begin
+  L := PixieColorLuminance(C);
+  // Very dark colours are made lighter on both sides, for contrast
+  if L <= BaseDarkLuminance then
+  begin
+    Result := LightColor(C);
+    if not Darken then
+      Result := LightColor(Result);
+  end
+  else if Darken then
+    Result := DarkColor(C)
+  else if L > BaseLightLuminance then
+    Result := C
+  else
+    Result := LightColor(C);
 end;
 
 end.
