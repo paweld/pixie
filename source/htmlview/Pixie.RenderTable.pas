@@ -861,7 +861,7 @@ begin
   MinTableWidth := MinTableWidth + TableWidthSpacing;
   MaxTableWidth := MaxTableWidth + TableWidthSpacing;
   TableWidth := TableWidth + TableWidthSpacing;
-  FGrid.CalcHorizontalPositions(FBorderSpacingX);
+  TableWidth := FGrid.CalcHorizontalPositions(FBorderSpacingX, TableWidth);
 
   RowSpanFound := False;
 

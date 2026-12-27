@@ -130,7 +130,8 @@ type
     function CalcTableWidth(BlockWidth: TPixiePixel; IsAuto: Boolean;
       IsFixedLayout: Boolean;
       out MinTableWidth, MaxTableWidth: TPixiePixel): TPixiePixel;
-    procedure CalcHorizontalPositions(BdrSpaceX: TPixiePixel);
+    function CalcHorizontalPositions(BdrSpaceX,
+      TableWidth: TPixiePixel): TPixiePixel;
     procedure CalcVerticalPositions(BdrSpaceY: TPixiePixel);
     procedure CalcRowsHeight(BlockHeight, BorderSpacingY: TPixiePixel);
 
@@ -1029,20 +1030,32 @@ begin
 end;
 
 // Under border-collapse the spacing is 0: a cell holds half of the borders
-// around it and the table the other half of its outer borders
-procedure TPixieTableGrid.CalcHorizontalPositions(BdrSpaceX: TPixiePixel);
+// around it and the table the other half of its outer borders.
+// Columns start and end on whole pixels, so adjacent cells meet without
+// sub-pixel gaps. The last column ends where the content of the table
+// (TableWidth) ends, so the cells fill the table as in browsers, but is
+// never made narrower than its width: then the table gets wider. Returns
+// the width of the table
+function TPixieTableGrid.CalcHorizontalPositions(BdrSpaceX,
+  TableWidth: TPixiePixel): TPixiePixel;
 var
   I: Integer;
   L: TPixiePixel;
   ColP: PPixieTableColumn;
 begin
-  // Round to prevent sub-pixel gaps between adjacent cells
+  Result := TableWidth;
   L := BdrSpaceX;
   for I := 0 to FColsCount - 1 do
   begin
     ColP := FColumns.Ptr(I);
     ColP^.Left := Round(L);
-    ColP^.Right := Round(L + ColP^.Width);
+    if I = FColsCount - 1 then
+    begin
+      ColP^.Right := Max(TableWidth - BdrSpaceX, ColP^.Left + ColP^.Width);
+      Result := Max(TableWidth, ColP^.Right + BdrSpaceX);
+    end
+    else
+      ColP^.Right := Round(L + ColP^.Width);
     L := ColP^.Right + BdrSpaceX;
   end;
 end;
