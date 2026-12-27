@@ -306,10 +306,9 @@ function PixieCTApplyFamilies(Str: Pointer; const Text: string;
 function PixieAddEmptyOutlines(Data: Pointer; Size: Integer;
   out Patched: TBytes): Boolean;
 
-// Returns True if the first name in a CSS font-family list is the generic
-// "monospace" keyword. Used by the CSS cascade to replicate Chrome's quirk
-// where keyword font sizes resolve against a 13px base in a monospace
-// context.
+// Returns True if a CSS font-family list is the generic "monospace" keyword
+// alone. Used by the CSS cascade to replicate Chrome's quirk where keyword
+// font sizes resolve against a 13px base in a monospace context.
 function PixieFontFamilyIsMonospace(const CssFamily: string): Boolean;
 
 const
@@ -2652,19 +2651,11 @@ begin
 end;
 
 function PixieFontFamilyIsMonospace(const CssFamily: string): Boolean;
-var
-  I, J, Len: Integer;
 begin
-  Len := Length(CssFamily);
-  I := 1;
-  while (I <= Len) and ((CssFamily[I] = ' ') or (CssFamily[I] = #9) or
-                        (CssFamily[I] = '"') or (CssFamily[I] = '''')) do
-    Inc(I);
-  J := I;
-  while (J <= Len) and (CssFamily[J] <> ',') and (CssFamily[J] <> '"') and
-        (CssFamily[J] <> '''') do
-    Inc(J);
-  Result := SameText(Trim(Copy(CssFamily, I, J - I)), 'monospace');
+  // Only the generic family alone, as Chrome counts it: not a list
+  // ("monospace, monospace" keeps the size), not a quoted name
+  Result := SameText(Trim(StringReplace(CssFamily, #9, ' ', [rfReplaceAll])),
+    'monospace');
 end;
 
 { TPixieFontDescription }

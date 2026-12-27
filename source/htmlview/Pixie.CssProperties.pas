@@ -134,6 +134,10 @@ type
     // Text/font fields
     FFont: PtrUInt;
     FFontFamily: string;
+    // The font size comes from a length not relative to the font (px, pt,
+    // vw...) on the element or an ancestor; a size from the keywords
+    // (medium, small...) or relative to one is not
+    FFontSizeAbsolute: Boolean;
     FFontMetrics: TPixieFontMetrics;
     FTextDecorationStyle: TPixieTextDecorationStyle;
     FTextEmphasisStyle: string;
@@ -278,6 +282,7 @@ type
     // Text/font properties
     property Font: PtrUInt read FFont write FFont;
     property FontFamily: string read FFontFamily write FFontFamily;
+    property FontSizeAbsolute: Boolean read FFontSizeAbsolute;
     property FontMetrics: TPixieFontMetrics read FFontMetrics write FFontMetrics;
     property TextDecorationStyle: TPixieTextDecorationStyle read FTextDecorationStyle write FTextDecorationStyle;
     property TextEmphasisStyle: string read FTextEmphasisStyle write FTextEmphasisStyle;
@@ -989,7 +994,8 @@ var
   Descr: TPixieFontDescription;
   InheritedWeight: Integer;
   Fm: TPixieFontMetrics;
-  SelfMono, ParentMono: Boolean;
+  SelfMono, ParentMono, ParentAbsolute: Boolean;
+  OwnSize: TPixiePropertyValue;
   CqWidth: TPixiePixel;
   CqEl: TPixieElement;
   FontSizeCalcCtx: TCalcContext;
@@ -1133,13 +1139,26 @@ begin
     end;
   end;
 
+  ParentAbsolute := (ElParent <> nil) and ElParent.Css.FontSizeAbsolute;
+  OwnSize := Tag.Style.GetProperty(Ord(psid_font_size));
+  if OwnSize.Kind <> pkCssLength then
+    FFontSizeAbsolute := ParentAbsolute
+  else if OwnSize.LengthVal.IsPredefined then
+    FFontSizeAbsolute := ParentAbsolute and
+      (OwnSize.LengthVal.Predef in [Ord(fsSmaller), Ord(fsLarger)])
+  else if OwnSize.LengthVal.Units in [cssUnitsPercentage, cssUnitsEm,
+    cssUnitsEx, cssUnitsCh, cssUnitsRem] then
+    FFontSizeAbsolute := ParentAbsolute
+  else
+    FFontSizeAbsolute := True;
+
   // Chrome quirk: when font-family changes from proportional to monospace
-  // (or vice versa) and font-size is not explicitly set, the inherited size
-  // is scaled by the ratio of default sizes (13/16 or 16/13).  This handles
-  // cases like <body style="font-family:monospace"> inheriting 16px from
-  // <html> and adjusting it down to 13px.
-  if (ElParent <> nil) and not Sz.IsPredefined and
-     (Tag.Style.GetProperty(Ord(psid_font_size)).Kind <> pkCssLength) then
+  // (or vice versa), the size is scaled by the ratio of default sizes
+  // (13/16 or 16/13).  This handles cases like <body style="font-family:
+  // monospace"> inheriting 16px from <html> and adjusting it down to 13px.
+  // Not for a size from a length the element or an ancestor gave (Chrome
+  // scales the sizes from the keywords, and sizes relative to them: em, %).
+  if (ElParent <> nil) and not Sz.IsPredefined and not FFontSizeAbsolute then
   begin
     SelfMono := PixieFontFamilyIsMonospace(FFontFamily);
     ParentMono := PixieFontFamilyIsMonospace(ElParent.Css.FontFamily);
