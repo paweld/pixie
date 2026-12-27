@@ -963,6 +963,7 @@ var
   I, Start, Len: Integer;
   Part, Raw, List: string;
   Entry: TPixieFontFaceEntry;
+  Found: Boolean;
 begin
   Resolved := Descr;
   if (Doc is TPixieDocument) then
@@ -970,12 +971,14 @@ begin
     Registry := TPixieDocument(Doc).FontFaceRegistry;
     if Registry.Entries.Count > 0 then
     begin
-      // Split family list; the first family with an @font-face entry is
-      // substituted with the name of its best matching font. The families
-      // after it stay in the list, those with an @font-face entry also
-      // substituted: a canvas takes a run it does not draw in the first
-      // font (an emoji, D2D) from a later family of the list.
+      // Split family list; each family with an @font-face entry is
+      // substituted with the name of its best matching font, the others
+      // stay in the list, in their order: a canvas takes the first family
+      // it has, as browsers do (a family of the system before the family
+      // of @font-face wins, one it does not have is skipped), and a run it
+      // does not draw in it from a later family of the list.
       List := '';
+      Found := False;
       Len := Length(Descr.Family);
       Start := 1;
       for I := 1 to Len + 1 do
@@ -991,15 +994,16 @@ begin
           if Part = '' then Continue;
           Entry := MatchFontFace(Registry, Part, Descr.Weight, Descr.Style);
           if Entry <> nil then
-            Raw := '"' + Entry.InternalName + '"'
-          else if List = '' then
-            Continue;
+          begin
+            Raw := '"' + Entry.InternalName + '"';
+            Found := True;
+          end;
           if List <> '' then
             List := List + ', ';
           List := List + Raw;
         end;
       end;
-      if List <> '' then
+      if Found then
         Resolved.Family := List;
     end;
   end;
