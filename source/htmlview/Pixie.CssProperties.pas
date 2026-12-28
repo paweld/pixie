@@ -28,6 +28,14 @@ const
     ( 9, 10, 13, 16, 18, 24, 32)
   );
 
+  // The default size of monospace text (font-size: medium), in pixels, as
+  // the browsers have it: 12 in Firefox on Linux, 13 elsewhere
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  MonospaceDefaultSize = 12;
+  {$ELSE}
+  MonospaceDefaultSize = 13;
+  {$ENDIF}
+
 type
   { TPixieCssLineHeight }
   TPixieCssLineHeight = record
@@ -1049,11 +1057,12 @@ begin
 
   if Sz.IsPredefined then
   begin
-    // Chrome quirk: in a monospace font-family context, keyword font sizes
-    // resolve against a fixed-font base (13px) instead of the standard 16px.
-    // Explicit lengths (e.g. font-size: 16px) are unaffected.
+    // Browser quirk: in a monospace font-family context, keyword font sizes
+    // resolve against a fixed-font base (MonospaceDefaultSize) instead of
+    // the standard 16px. Explicit lengths (e.g. font-size: 16px) are
+    // unaffected.
     if PixieFontFamilyIsMonospace(FFontFamily) then
-      KeywordBase := 13
+      KeywordBase := MonospaceDefaultSize
     else
       KeywordBase := DocFontSize;
     IdxInTable := Round(KeywordBase - 9);
@@ -1152,10 +1161,11 @@ begin
   else
     FFontSizeAbsolute := True;
 
-  // Chrome quirk: when font-family changes from proportional to monospace
+  // Browser quirk: when font-family changes from proportional to monospace
   // (or vice versa), the size is scaled by the ratio of default sizes
-  // (13/16 or 16/13).  This handles cases like <body style="font-family:
-  // monospace"> inheriting 16px from <html> and adjusting it down to 13px.
+  // (MonospaceDefaultSize/16 or 16/MonospaceDefaultSize).  This handles
+  // cases like <body style="font-family: monospace"> inheriting 16px from
+  // <html> and adjusting it down to MonospaceDefaultSize.
   // Not for a size from a length the element or an ancestor gave (Chrome
   // scales the sizes from the keywords, and sizes relative to them: em, %).
   if (ElParent <> nil) and not Sz.IsPredefined and not FFontSizeAbsolute then
@@ -1163,9 +1173,9 @@ begin
     SelfMono := PixieFontFamilyIsMonospace(FFontFamily);
     ParentMono := PixieFontFamilyIsMonospace(ElParent.Css.FontFamily);
     if SelfMono and not ParentMono then
-      FS := FS * 13 / 16
+      FS := FS * MonospaceDefaultSize / 16
     else if not SelfMono and ParentMono then
-      FS := FS * 16 / 13;
+      FS := FS * 16 / MonospaceDefaultSize;
   end;
 
   FCssFontSize.SetValue(FS, cssUnitsNone);
