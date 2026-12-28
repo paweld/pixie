@@ -29,6 +29,7 @@ type
     FIterSelfSize: TPixieContainingBlockContext;
     FIterFmtCtx: TPixieFormattingContext;
     FSuppressStrut: Boolean;
+    FStrut: Boolean;
 
     function FinishLastBox(EndOfRender: Boolean;
       const SelfSize: TPixieContainingBlockContext): TPixieLineBoxItemList;
@@ -136,6 +137,11 @@ begin
   // Also applies to anonymous blocks created inside table cells when
   // inline content is split by block-level elements.
   FSuppressStrut := False;
+  // Lines of normal line height have the strut but in quirks mode, as in
+  // browsers (in quirks mode only the boxes of the line count)
+  Doc := SrcEl.GetDocument;
+  FStrut := not ((Doc <> nil) and (Doc is TPixieDocument) and
+    (TPixieDocument(Doc).Mode = dmQuirks));
   if (SrcEl.Css.Display = displayTableCell) or
      ((SrcEl.Parent <> nil) and
       (SrcEl.Parent.Css.Display = displayTableCell)) then
@@ -274,7 +280,8 @@ begin
       Css.LineHeight,
       Css.FontMetrics,
       Css.TextAlign,
-      FSuppressStrut));
+      FSuppressStrut,
+      FStrut));
 
     // Re-add overflow items from the finished line box
     for I := 0 to Items.Count - 1 do

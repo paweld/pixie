@@ -124,6 +124,7 @@ type
     FTextAlign: TPixieTextAlign;
     FMinWidth: TPixiePixel;
     FSuppressStrut: Boolean;
+    FStrut: Boolean;
     FItems: TPixieLineBoxItemList;
 
     function HaveLastSpace: Boolean;
@@ -132,7 +133,7 @@ type
     constructor Create(ATop, ALeft, ARight: TPixiePixel;
       const ALineHeight: TPixieCssLineHeight;
       const AFm: TPixieFontMetrics; AAlign: TPixieTextAlign;
-      ASuppressStrut: Boolean = False);
+      ASuppressStrut: Boolean = False; AStrut: Boolean = False);
     destructor Destroy; override;
 
     function Bottom: TPixiePixel;
@@ -531,7 +532,7 @@ end;
 constructor TPixieLineBox.Create(ATop, ALeft, ARight: TPixiePixel;
   const ALineHeight: TPixieCssLineHeight;
   const AFm: TPixieFontMetrics; AAlign: TPixieTextAlign;
-  ASuppressStrut: Boolean);
+  ASuppressStrut, AStrut: Boolean);
 begin
   inherited Create;
   FTop := ATop;
@@ -545,6 +546,7 @@ begin
   FTextAlign := AAlign;
   FMinWidth := 0;
   FSuppressStrut := ASuppressStrut;
+  FStrut := AStrut and not ASuppressStrut;
   FItems := TPixieLineBoxItemList.Create(True);
 end;
 
@@ -1257,6 +1259,15 @@ begin
     begin
       LineMaxHeight.Top := Min(LineMaxHeight.Top, InlineBoxesDims.Top);
       LineMaxHeight.Bottom := Max(LineMaxHeight.Bottom, InlineBoxesDims.Bottom);
+      // The strut (CSS 2.1, 10.8.1): an empty inline box of the font and
+      // line height of the block, placed as its text would be
+      if FStrut then
+      begin
+        LineMaxHeight.Top := Min(LineMaxHeight.Top,
+          FFontMetrics.BaseLine - FFontMetrics.Height);
+        LineMaxHeight.Bottom := Max(LineMaxHeight.Bottom,
+          FFontMetrics.BaseLine);
+      end;
 
       FHeight := Max(LineMaxHeight.Height,
         Max(TopAlignedMaxHeight.Height, BottomAlignedMaxHeight.Height));
