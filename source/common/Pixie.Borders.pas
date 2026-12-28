@@ -93,6 +93,45 @@ type
       out Outer: TPixieMargins): Boolean;
   end;
 
+  TPixieBorderPoint = record
+    X, Y: Double;
+  end;
+  TPixieBorderQuad = array[0..3] of TPixieBorderPoint;
+
+  // Sides of one colour, filled together as one area
+  TPixieBorderFill = record
+    Color: TPixieWebColor;
+    Count: Integer;
+    Quads: array[0..3] of TPixieBorderQuad;
+  end;
+
+  // The filled sides of a border, a group per colour, in painting order
+  TPixieBorderFills = record
+    Count: Integer;
+    Groups: array[0..3] of TPixieBorderFill;
+  end;
+
+// True for a side drawn as a filled area: every style but none, hidden,
+// dotted, dashed and double (the canvases stroke these)
+function PixieBorderIsFilled(const Side: TPixieBorder): Boolean;
+
+// The box of a border to draw: outer edges L, T, R, B and widths of the
+// sides (0 for none and hidden). With Snap the edges and widths are on
+// whole device pixels (device = user * S + D), so thin borders stay crisp,
+// given back in user space
+procedure PixieBorderBox(const Borders: TPixieBorders; X, Y, W, H: Double;
+  Snap: Boolean; SX, SY, DX, DY: Double;
+  out L, T, R, B, WL, WT, WR, WB: Double);
+
+// The filled sides as areas, as browsers draw them: sides of one colour
+// form one area (a colour with alpha is not painted twice in a corner),
+// sides of other colours meet on the line from the outer to the inner
+// corner. A side painted before covers a corner it shares with a side of
+// another colour if it is opaque, so the line is not blended with the
+// background
+procedure PixieBorderFills(const Borders: TPixieBorders;
+  L, T, R, B, WL, WT, WR, WB: Double; out Fills: TPixieBorderFills);
+
 // Colour of a side of an inset, outset, groove or ridge border, as Chrome
 // gives it: Darken for the shadowed side (top and left of inset, bottom and
 // right of outset)
@@ -363,6 +402,132 @@ begin
   Inner.Radius := Radius;
   Inner.Radius.SubMargins(Outer);
   Result := Found;
+end;
+
+function PixieBorderIsFilled(const Side: TPixieBorder): Boolean;
+begin
+  Result := (Side.Width > 0) and not (Side.Style in [bsNone, bsHidden,
+    bsDotted, bsDashed, bsDouble]);
+end;
+
+procedure PixieBorderBox(const Borders: TPixieBorders; X, Y, W, H: Double;
+  Snap: Boolean; SX, SY, DX, DY: Double;
+  out L, T, R, B, WL, WT, WR, WB: Double);
+
+  function SideW(const Side: TPixieBorder; S: Double): Double;
+  begin
+    if (Side.Width <= 0) or (Side.Style in [bsNone, bsHidden]) then
+      Result := 0
+    else if Snap then
+      Result := Max(1, Round(Side.Width * Abs(S))) / Abs(S)
+    else
+      Result := Side.Width;
+  end;
+
+begin
+  if Snap then
+  begin
+    L := (Floor(X * SX + DX + 0.5) - DX) / SX;
+    R := (Floor((X + W) * SX + DX + 0.5) - DX) / SX;
+    T := (Floor(Y * SY + DY + 0.5) - DY) / SY;
+    B := (Floor((Y + H) * SY + DY + 0.5) - DY) / SY;
+  end
+  else
+  begin
+    L := X;
+    R := X + W;
+    T := Y;
+    B := Y + H;
+  end;
+  WL := SideW(Borders.Left, SX);
+  WT := SideW(Borders.Top, SY);
+  WR := SideW(Borders.Right, SX);
+  WB := SideW(Borders.Bottom, SY);
+end;
+
+procedure PixieBorderFills(const Borders: TPixieBorders;
+  L, T, R, B, WL, WT, WR, WB: Double; out Fills: TPixieBorderFills);
+var
+  Sides: array[0..3] of TPixieBorder;
+  Group: array[0..3] of Integer;
+  I, J: Integer;
+  Q: TPixieBorderQuad;
+
+  function P(AX, AY: Double): TPixieBorderPoint;
+  begin
+    Result.X := AX;
+    Result.Y := AY;
+  end;
+
+  // True if side I covers the whole corner it shares with side N
+  function Covers(I, N: Integer): Boolean;
+  begin
+    if not PixieBorderIsFilled(Sides[N]) then
+      Exit(True);
+    Result := (Group[I] < Group[N]) and (Sides[I].Color.Alpha = 255);
+  end;
+
+begin
+  // Top, right, bottom, left: the order the canvases always used
+  Sides[0] := Borders.Top;
+  Sides[1] := Borders.Right;
+  Sides[2] := Borders.Bottom;
+  Sides[3] := Borders.Left;
+  Fills.Count := 0;
+  for I := 0 to 3 do
+  begin
+    Group[I] := -1;
+    if not PixieBorderIsFilled(Sides[I]) then Continue;
+    for J := 0 to Fills.Count - 1 do
+      if Fills.Groups[J].Color = Sides[I].Color then
+        Group[I] := J;
+    if Group[I] < 0 then
+    begin
+      Group[I] := Fills.Count;
+      Fills.Groups[Fills.Count].Color := Sides[I].Color;
+      Fills.Groups[Fills.Count].Count := 0;
+      Inc(Fills.Count);
+    end;
+  end;
+  // The outer edge, then the inner one, clockwise; at each end the inner
+  // corner or, covering the corner, the outer edge of the next side
+  for I := 0 to 3 do
+  begin
+    if Group[I] < 0 then Continue;
+    case I of
+      0:
+      begin
+        Q[0] := P(L, T);
+        Q[1] := P(R, T);
+        if Covers(0, 1) then Q[2] := P(R, T + WT) else Q[2] := P(R - WR, T + WT);
+        if Covers(0, 3) then Q[3] := P(L, T + WT) else Q[3] := P(L + WL, T + WT);
+      end;
+      1:
+      begin
+        Q[0] := P(R, T);
+        Q[1] := P(R, B);
+        if Covers(1, 2) then Q[2] := P(R - WR, B) else Q[2] := P(R - WR, B - WB);
+        if Covers(1, 0) then Q[3] := P(R - WR, T) else Q[3] := P(R - WR, T + WT);
+      end;
+      2:
+      begin
+        Q[0] := P(R, B);
+        Q[1] := P(L, B);
+        if Covers(2, 3) then Q[2] := P(L, B - WB) else Q[2] := P(L + WL, B - WB);
+        if Covers(2, 1) then Q[3] := P(R, B - WB) else Q[3] := P(R - WR, B - WB);
+      end;
+    else
+      Q[0] := P(L, B);
+      Q[1] := P(L, T);
+      if Covers(3, 0) then Q[2] := P(L + WL, T) else Q[2] := P(L + WL, T + WT);
+      if Covers(3, 2) then Q[3] := P(L + WL, B) else Q[3] := P(L + WL, B - WB);
+    end;
+    with Fills.Groups[Group[I]] do
+    begin
+      Quads[Count] := Q;
+      Inc(Count);
+    end;
+  end;
 end;
 
 // Chrome's Color::Light and Color::Dark: channels scaled so that the largest

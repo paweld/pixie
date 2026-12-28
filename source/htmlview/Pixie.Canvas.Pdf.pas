@@ -3184,14 +3184,11 @@ end;
 procedure TPixiePdfCanvas.DrawBorders(const Borders: TPixieBorders;
   const Pos: TPixiePosition; IsRoot: Boolean);
 
-  procedure DrawSide(const Border: TPixieBorder;
+  procedure DrawSideLines(const Border: TPixieBorder;
     X1, Y1, X2, Y2: Single);
   var
     PX1, PY1, PX2, PY2, PW, LineW, Len, Nx, Ny, Offset: Single;
   begin
-    if (Border.Width <= 0) or (Border.Style = bsNone) or
-       (Border.Style = bsHidden) then Exit;
-
     // Double: two lines of a third of the width with a third between
     // them, as the canvases of the view draw it
     if Border.Style = bsDouble then
@@ -3248,10 +3245,57 @@ procedure TPixiePdfCanvas.DrawBorders(const Borders: TPixieBorders;
       EmitLn('0 J');
   end;
 
+  procedure DrawSide(const Border: TPixieBorder;
+    X1, Y1, X2, Y2: Single);
+  begin
+    if (Border.Width <= 0) or (Border.Style = bsNone) or
+       (Border.Style = bsHidden) or (Border.Color.Alpha = 0) then Exit;
+    if Border.Color.Alpha < 255 then
+      PushOpacity(Border.Color.Alpha / 255.0);
+    try
+      DrawSideLines(Border, X1, Y1, X2, Y2);
+    finally
+      if Border.Color.Alpha < 255 then
+        PopOpacity;
+    end;
+  end;
+
+  // Filled sides (solid and the 3D styles) as areas meeting on the
+  // diagonals of the corners, as in the view
+  procedure FillAreas(const Fills: TPixieBorderFills);
+  var
+    G, I, K: Integer;
+    A: Byte;
+  begin
+    for G := 0 to Fills.Count - 1 do
+    begin
+      A := Fills.Groups[G].Color.Alpha;
+      if A = 0 then Continue;
+      if A < 255 then
+        PushOpacity(A / 255.0);
+      SetPdfColor(Fills.Groups[G].Color, True);
+      for I := 0 to Fills.Groups[G].Count - 1 do
+      begin
+        EmitLn(PdfFloat(PxToPt(Fills.Groups[G].Quads[I][0].X)) + ' ' +
+          PdfFloat(PxToY(Fills.Groups[G].Quads[I][0].Y)) + ' m');
+        for K := 1 to 3 do
+          EmitLn(PdfFloat(PxToPt(Fills.Groups[G].Quads[I][K].X)) + ' ' +
+            PdfFloat(PxToY(Fills.Groups[G].Quads[I][K].Y)) + ' l');
+        EmitLn('h');
+      end;
+      EmitLn('f');
+      if A < 255 then
+        PopOpacity;
+    end;
+  end;
+
 var
   X, Y, W, H: Single;
   HasR: Boolean;
   PW: Single;
+  EL, ET, ER, EB, WL, WT, WR, WB: Double;
+  Fills: TPixieBorderFills;
+  OneColor: Boolean;
 begin
   if not Borders.IsVisible then Exit;
 
@@ -3269,8 +3313,10 @@ begin
   begin
     // Stroke a rounded rect path using the top border's style
     if (Borders.Top.Width > 0) and (Borders.Top.Style <> bsNone) and
-       (Borders.Top.Style <> bsHidden) then
+       (Borders.Top.Style <> bsHidden) and (Borders.Top.Color.Alpha > 0) then
     begin
+      if Borders.Top.Color.Alpha < 255 then
+        PushOpacity(Borders.Top.Color.Alpha / 255.0);
       PW := PxToPt(Borders.Top.Width);
       SetPdfColor(Borders.Top.Color, False);
       EmitLn(PdfFloat(PW) + ' w');
@@ -3289,26 +3335,37 @@ begin
       EmitLn('S');
       if Borders.Top.Style = bsDotted then
         EmitLn('0 J');
+      if Borders.Top.Color.Alpha < 255 then
+        PopOpacity;
     end;
     Exit;
   end;
 
-  // Top
-  DrawSide(Borders.Top,
-    X, Y + Borders.Top.Width / 2,
-    X + W, Y + Borders.Top.Width / 2);
-  // Right
-  DrawSide(Borders.Right,
-    X + W - Borders.Right.Width / 2, Y,
-    X + W - Borders.Right.Width / 2, Y + H);
-  // Bottom
-  DrawSide(Borders.Bottom,
-    X, Y + H - Borders.Bottom.Width / 2,
-    X + W, Y + H - Borders.Bottom.Width / 2);
-  // Left
-  DrawSide(Borders.Left,
-    X + Borders.Left.Width / 2, Y,
-    X + Borders.Left.Width / 2, Y + H);
+  PixieBorderBox(Borders, X, Y, W, H, False, 1, 1, 0, 0,
+    EL, ET, ER, EB, WL, WT, WR, WB);
+  PixieBorderFills(Borders, EL, ET, ER, EB, WL, WT, WR, WB, Fills);
+  // Sides of one opaque colour look the same as lines, and some readers
+  // (PDFium) draw thin filled areas wider than lines: they stay lines
+  OneColor := (Fills.Count = 1) and (Fills.Groups[0].Color.Alpha = 255);
+  if not OneColor then
+    FillAreas(Fills);
+  // Dotted, dashed and double sides are lines in any case
+  if OneColor or not PixieBorderIsFilled(Borders.Top) then
+    DrawSide(Borders.Top,
+      X, Y + Borders.Top.Width / 2,
+      X + W, Y + Borders.Top.Width / 2);
+  if OneColor or not PixieBorderIsFilled(Borders.Right) then
+    DrawSide(Borders.Right,
+      X + W - Borders.Right.Width / 2, Y,
+      X + W - Borders.Right.Width / 2, Y + H);
+  if OneColor or not PixieBorderIsFilled(Borders.Bottom) then
+    DrawSide(Borders.Bottom,
+      X, Y + H - Borders.Bottom.Width / 2,
+      X + W, Y + H - Borders.Bottom.Width / 2);
+  if OneColor or not PixieBorderIsFilled(Borders.Left) then
+    DrawSide(Borders.Left,
+      X + Borders.Left.Width / 2, Y,
+      X + Borders.Left.Width / 2, Y + H);
 end;
 
 // ---------------------------------------------------------------------------

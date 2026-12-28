@@ -77,8 +77,7 @@ type
     procedure ClearDashPattern;
     procedure DrawBorderSide(const Border: TPixieBorder;
       X1, Y1, X2, Y2: Single);
-    function FillSnappedSide(const Border: TPixieBorder;
-      X1, Y1, X2, Y2: CGFloat): Boolean;
+    procedure FillBorderAreas(const Fills: TPixieBorderFills);
     procedure SetSyntheticBold(Info: TPixieCGFont;
       const Color: TPixieWebColor);
     function LoadSvgFile(const Path: string): TPixieImageHandle;
@@ -1055,26 +1054,26 @@ begin
   CGContextSetLineDash(FCG, 0, nil, 0);
 end;
 
-// Fills a border side given in device pixels (any two opposite corners)
-// without anti-aliasing. Returns False for styles that must be stroked
-// (dotted, dashed, double).
-function TPixieCGCanvas.FillSnappedSide(const Border: TPixieBorder;
-  X1, Y1, X2, Y2: CGFloat): Boolean;
+// Fills the areas of the filled sides of a border, a path per colour
+procedure TPixieCGCanvas.FillBorderAreas(const Fills: TPixieBorderFills);
 var
-  R: CGRect;
+  G, I, K: Integer;
 begin
-  Result := False;
-  if (Border.Width <= 0) or (Border.Style in [bsNone, bsHidden, bsDotted,
-     bsDashed, bsDouble]) then
-    Exit;
-  R := CGContextConvertRectToUserSpace(FCG, CGRectMake(Min(X1, X2),
-    Min(Y1, Y2), Abs(X2 - X1), Abs(Y2 - Y1)));
-  CGContextSaveGState(FCG);
-  CGContextSetShouldAntialias(FCG, 0); // CBool: 0 = false
-  SetFillColor(Border.Color);
-  CGContextFillRect(FCG, R);
-  CGContextRestoreGState(FCG);
-  Result := True;
+  for G := 0 to Fills.Count - 1 do
+  begin
+    SetFillColor(Fills.Groups[G].Color);
+    CGContextBeginPath(FCG);
+    for I := 0 to Fills.Groups[G].Count - 1 do
+    begin
+      CGContextMoveToPoint(FCG, Fills.Groups[G].Quads[I][0].X,
+        Fills.Groups[G].Quads[I][0].Y);
+      for K := 1 to 3 do
+        CGContextAddLineToPoint(FCG, Fills.Groups[G].Quads[I][K].X,
+          Fills.Groups[G].Quads[I][K].Y);
+      CGContextClosePath(FCG);
+    end;
+    CGContextFillPath(FCG);
+  end;
 end;
 
 procedure TPixieCGCanvas.DrawBorders(const Borders: TPixieBorders;
@@ -1083,7 +1082,8 @@ var
   X, Y, W, H: Single;
   M: CGAffineTransform;
   Snap: Boolean;
-  DL, DT, DR, DB, SX, SY: CGFloat;
+  EL, ET, ER, EB, WL, WT, WR, WB: Double;
+  Fills: TPixieBorderFills;
 begin
   if FCG = nil then Exit;
   if not Borders.IsVisible then Exit;
@@ -1105,44 +1105,29 @@ begin
     end;
   end;
 
-  // Snap the box to device pixels and fill solid sides inwards from its
-  // edges, so thin borders stay crisp and corners meet exactly (as in the
-  // Cairo, Qt and D2D canvases). The device y axis may point up or down
-  // (flipped NSView or not): SY carries its direction.
+  // Filled sides (solid and the 3D styles) as areas on whole device pixels,
+  // so thin borders stay crisp, meeting on the diagonals of the corners as
+  // in browsers; dotted, dashed and double sides are stroked. The device y
+  // axis may point up or down (flipped NSView or not): M.d keeps its sign
   M := CGContextGetUserSpaceToDeviceSpaceTransform(FCG);
   Snap := (M.b = 0) and (M.c = 0) and (M.a > 0) and (M.d <> 0);
-  SX := M.a;
-  SY := M.d;
-  DL := Floor(X * SX + M.tx + 0.5);
-  DR := Floor((X + W) * SX + M.tx + 0.5);
-  DT := Floor(Y * SY + M.ty + 0.5);
-  DB := Floor((Y + H) * SY + M.ty + 0.5);
-  if SY > 0 then SY := 1 else SY := -1;
-
-  // Top
-  if not (Snap and FillSnappedSide(Borders.Top, DL, DT, DR,
-     DT + SY * Max(1, Round(Borders.Top.Width * Abs(M.d))))) then
+  PixieBorderBox(Borders, X, Y, W, H, Snap, M.a, M.d, M.tx, M.ty,
+    EL, ET, ER, EB, WL, WT, WR, WB);
+  PixieBorderFills(Borders, EL, ET, ER, EB, WL, WT, WR, WB, Fills);
+  FillBorderAreas(Fills);
+  if not PixieBorderIsFilled(Borders.Top) then
     DrawBorderSide(Borders.Top,
       X, Y + Borders.Top.Width / 2,
       X + W, Y + Borders.Top.Width / 2);
-
-  // Right
-  if not (Snap and FillSnappedSide(Borders.Right,
-     DR - Max(1, Round(Borders.Right.Width * SX)), DT, DR, DB)) then
+  if not PixieBorderIsFilled(Borders.Right) then
     DrawBorderSide(Borders.Right,
       X + W - Borders.Right.Width / 2, Y,
       X + W - Borders.Right.Width / 2, Y + H);
-
-  // Bottom
-  if not (Snap and FillSnappedSide(Borders.Bottom, DL,
-     DB - SY * Max(1, Round(Borders.Bottom.Width * Abs(M.d))), DR, DB)) then
+  if not PixieBorderIsFilled(Borders.Bottom) then
     DrawBorderSide(Borders.Bottom,
       X, Y + H - Borders.Bottom.Width / 2,
       X + W, Y + H - Borders.Bottom.Width / 2);
-
-  // Left
-  if not (Snap and FillSnappedSide(Borders.Left, DL, DT,
-     DL + Max(1, Round(Borders.Left.Width * SX)), DB)) then
+  if not PixieBorderIsFilled(Borders.Left) then
     DrawBorderSide(Borders.Left,
       X + Borders.Left.Width / 2, Y,
       X + Borders.Left.Width / 2, Y + H);
