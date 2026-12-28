@@ -332,11 +332,26 @@ uses
   MacOSAll;
 {$ENDIF}
 
+{$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+function PixieFcGenericFamily(const Name: string): string; forward;
+{$ENDIF}
+
 function MapGenericFamily(const Name: string): string;
 var
   Lower: string;
 begin
   Lower := LowerCase(Name);
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  // As Firefox takes them: the family fontconfig gives for the generic
+  // name, by the settings of the system
+  if (Lower = 'serif') or (Lower = 'sans-serif') or
+     (Lower = 'monospace') or (Lower = 'cursive') or
+     (Lower = 'fantasy') or (Lower = 'system-ui') then
+  begin
+    Result := PixieFcGenericFamily(Lower);
+    if Result <> '' then Exit;
+  end;
+  {$ENDIF}
   {$IFDEF MSWINDOWS}
   if Lower = 'monospace' then Exit('Consolas');
   if Lower = 'sans-serif' then Exit('Segoe UI');
@@ -354,6 +369,7 @@ begin
   if Lower = 'system-ui' then Exit('.AppleSystemUIFont');
   {$ENDIF}
   {$IF DEFINED(LINUX)}
+  // Without fontconfig
   if Lower = 'monospace' then Exit('DejaVu Sans Mono');
   if Lower = 'sans-serif' then Exit('DejaVu Sans');
   if Lower = 'serif' then Exit('DejaVu Serif');
@@ -1586,6 +1602,51 @@ begin
     Inc(I);
   end;
   FcPatternDestroy(R);
+end;
+
+var
+  GFcGenericNames, GFcGenericFamilies: array of string;
+
+// The family of the font fontconfig gives for a generic family (Name in
+// lower case), '' without fontconfig
+function PixieFcGenericFamily(const Name: string): string;
+const
+  FcMatchPattern = 0;
+  FcResultMatch = 0;
+var
+  P, R: Pointer;
+  Res: LongInt;
+  S: PAnsiChar;
+  I: Integer;
+begin
+  for I := 0 to High(GFcGenericNames) do
+    if GFcGenericNames[I] = Name then
+      Exit(GFcGenericFamilies[I]);
+  Result := '';
+  if PixieFontconfigAvailable then
+  begin
+    P := FcPatternCreate();
+    if P <> nil then
+    try
+      FcPatternAddString(P, 'family', PAnsiChar(UTF8Encode(Name)));
+      FcConfigSubstitute(nil, P, FcMatchPattern);
+      FcDefaultSubstitute(P);
+      R := FcFontMatch(nil, P, Res);
+      if R <> nil then
+      begin
+        if FcPatternGetString(R, 'family', 0, S) = FcResultMatch then
+          Result := string(UTF8String(S));
+        FcPatternDestroy(R);
+      end;
+    finally
+      FcPatternDestroy(P);
+    end;
+  end;
+  I := Length(GFcGenericNames);
+  SetLength(GFcGenericNames, I + 1);
+  SetLength(GFcGenericFamilies, I + 1);
+  GFcGenericNames[I] := Name;
+  GFcGenericFamilies[I] := Result;
 end;
 
 procedure TPixieFcFamilies.Lookup(Index: Integer);
