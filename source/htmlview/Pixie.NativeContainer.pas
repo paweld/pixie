@@ -1007,6 +1007,12 @@ begin
         Resolved.Family := List;
     end;
   end;
+  // The default font of the document if the canvas has no family of the
+  // list, as browsers take their standard font
+  if (FDefaultFontName <> '') and
+     (Pos(PixieDefaultFamilySeparator, Resolved.Family) = 0) then
+    Resolved.Family := Resolved.Family + PixieDefaultFamilySeparator +
+      FDefaultFontName;
   Result := PtrUInt(FCanvas.CreateFont(Resolved, Metrics));
 end;
 

@@ -30,8 +30,15 @@ type
 // individual names, maps generic families to platform fonts, and
 // calls CheckFont for each until one succeeds. Returns the resolved
 // name, or the platform default if nothing matched.
+// The list may end with PixieDefaultFamilySeparator and the families of
+// the default font of the document: they are taken only if the platform
+// has no family before it, as browsers take their standard font.
 type
   TPixieFontCheckFunc = function(const Name: string): Boolean;
+
+const
+  // Not a character of a CSS font-family value (it ends the declaration)
+  PixieDefaultFamilySeparator = ';';
 
 function PixieResolveFontFamily(const CssFamily: string;
   CheckFont: TPixieFontCheckFunc): string;
@@ -381,7 +388,8 @@ begin
   Result := '';
 end;
 
-function PixieResolveFontFamily(const CssFamily: string;
+// The first family of a list the platform has, '' if none
+function FindListFamily(const CssFamily: string;
   CheckFont: TPixieFontCheckFunc): string;
 var
   I, Start, Len, Count: Integer;
@@ -423,6 +431,25 @@ begin
         Exit(Part);
     end;
   end;
+  Result := '';
+end;
+
+function PixieResolveFontFamily(const CssFamily: string;
+  CheckFont: TPixieFontCheckFunc): string;
+var
+  Sep: Integer;
+begin
+  Sep := Pos(PixieDefaultFamilySeparator, CssFamily);
+  if Sep > 0 then
+  begin
+    Result := FindListFamily(Copy(CssFamily, 1, Sep - 1), CheckFont);
+    if Result = '' then
+      Result := PixieResolveFontFamily(
+        Copy(CssFamily, Sep + 1, MaxInt), CheckFont);
+    Exit;
+  end;
+  Result := FindListFamily(CssFamily, CheckFont);
+  if Result <> '' then Exit;
 
   // Platform default fallback
   {$IFDEF MSWINDOWS}
@@ -437,7 +464,8 @@ begin
   {$ENDIF}
 end;
 
-function PixieResolveFontFamilies(const CssFamily: string;
+// All the families of a list the platform has, none if none
+function ListFamilies(const CssFamily: string;
   CheckFont: TPixieFontCheckFunc): TPixieStringArray;
 var
   I, J, Start, Len, Count: Integer;
@@ -474,7 +502,24 @@ begin
       Result[Count] := Name;
       Inc(Count);
     end;
-  if Count = 0 then
+end;
+
+function PixieResolveFontFamilies(const CssFamily: string;
+  CheckFont: TPixieFontCheckFunc): TPixieStringArray;
+var
+  Sep: Integer;
+begin
+  Sep := Pos(PixieDefaultFamilySeparator, CssFamily);
+  if Sep > 0 then
+  begin
+    Result := ListFamilies(Copy(CssFamily, 1, Sep - 1), CheckFont);
+    if Length(Result) = 0 then
+      Result := PixieResolveFontFamilies(
+        Copy(CssFamily, Sep + 1, MaxInt), CheckFont);
+    Exit;
+  end;
+  Result := ListFamilies(CssFamily, CheckFont);
+  if Length(Result) = 0 then
   begin
     SetLength(Result, 1);
     Result[0] := PixieResolveFontFamily('', CheckFont);
