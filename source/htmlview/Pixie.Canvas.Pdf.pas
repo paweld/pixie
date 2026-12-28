@@ -155,6 +155,10 @@ type
     // How far the baseline of the lines of the font (Metrics.Ascent) is
     // below RunAscent, where the view draws a text of its faces
     BaselineShift: Single;
+    // pvbLayout: the baseline of a text of this font, from the top of its
+    // text layout in the view (D2D: the line of the layout has the line
+    // gap of the font); 0: the ascent of the face
+    LayoutAscent: Single;
     // A font of the font fallback of the text, made with the metrics of
     // its file: not a font the view makes for its family
     Fallback: Boolean;
@@ -3633,6 +3637,12 @@ begin
     Metrics.Descent := LineHeight - LineAscent;
     Metrics.Height := LineHeight;
   end;
+  // The view draws each text in a text layout: its baseline is where the
+  // layout puts it for the font
+  if FMatcher.Available and (FMatcher.Baseline = pvbLayout) and
+    not FMatcher.TextBaseline(Family, Descr.Weight,
+    Descr.Style = fstItalic, Descr.Size, ' ', Info.LayoutAscent) then
+    Info.LayoutAscent := 0;
 
   Metrics.SubShift := Metrics.Ascent * 0.25;
   Metrics.SuperShift := Metrics.Ascent * 0.35;
@@ -5000,7 +5010,10 @@ begin
         // face of the font fallback or of an emoji sequence can make the
         // line higher than the font, and its baseline lower. Only then is
         // the text system asked (one layout of the text).
-        TextY := Y + Info.TtFont.Ascent * Scale;
+        if Info.LayoutAscent > 0 then
+          TextY := Y + Info.LayoutAscent
+        else
+          TextY := Y + Info.TtFont.Ascent * Scale;
         Other := False;
         I := 1;
         Len := Length(Text);

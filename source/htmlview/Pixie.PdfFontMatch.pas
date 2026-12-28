@@ -410,6 +410,17 @@ type
   end;
   PPdfDWLineMetrics = ^TPdfDWLineMetrics;
 
+  // DWRITE_FONT_METRICS
+  TPdfDWFontMetrics = record
+    DesignUnitsPerEm, Ascent, Descent: Word;
+    LineGap: SmallInt;
+    CapHeight, XHeight: Word;
+    UnderlinePosition: SmallInt;
+    UnderlineThickness: Word;
+    StrikethroughPosition: SmallInt;
+    StrikethroughThickness: Word;
+  end;
+
   TPdfDWTextRange = record
     StartPosition, Length: Cardinal;
   end;
@@ -795,6 +806,8 @@ type
     function TextBaseline(const Name: string; Weight: Integer;
       Italic: Boolean; Size: Single; const Text: string;
       out B: Single; const Families: string): Boolean;
+    function ViewMetrics(const Name: string; Weight: Integer;
+      Italic: Boolean; Size: Single; out VM: TPixieViewMetrics): Boolean;
   end;
 
 const
@@ -1945,6 +1958,38 @@ begin
   if Failed(Layout.GetLineMetrics(@LM, 1, Count)) or (Count < 1) then Exit;
   B := LM.Baseline;
   Result := B > 0;
+end;
+
+// The metrics the D2D canvas gives a font (its CreateFont): the design
+// metrics of the DirectWrite font of the family, weight and style, the
+// line with the line gap of the font
+function TPdfDWriteMatcher.ViewMetrics(const Name: string; Weight: Integer;
+  Italic: Boolean; Size: Single; out VM: TPixieViewMetrics): Boolean;
+var
+  Family: IPdfDWFontFamily;
+  Font: IPdfDWFont;
+  Collection: IPdfDWFontCollection;
+  FamilyName: UnicodeString;
+  Stretch: Integer;
+  FM: TPdfDWFontMetrics;
+  Scale: Single;
+begin
+  Result := False;
+  FillChar(VM, SizeOf(VM), 0);
+  if (Size <= 0) or
+     not FindFamily(Name, Family, Stretch, Collection, FamilyName) then Exit;
+  if Failed(Family.GetFirstMatchingFont(DWWeight(Weight), Stretch,
+    DWStyle(Italic), Font)) or (Font = nil) then Exit;
+  FillChar(FM, SizeOf(FM), 0);
+  Font.GetMetrics(@FM);
+  if FM.DesignUnitsPerEm = 0 then Exit;
+  Scale := Size / FM.DesignUnitsPerEm;
+  VM.Ascent := FM.Ascent * Scale;
+  VM.Descent := FM.Descent * Scale;
+  VM.Height := (Integer(FM.Ascent) + FM.Descent + FM.LineGap) * Scale;
+  VM.XHeight := FM.XHeight * Scale;
+  VM.ChWidth := Size * 0.6;
+  Result := True;
 end;
 {$ENDIF}
 
@@ -4977,6 +5022,10 @@ begin
   {$IFDEF PIXIE_PDF_CORETEXT}
   Result := TPdfCTMatcher(FImpl).ViewMetrics(Family, Weight, Italic, Size,
     VM);
+  {$ENDIF}
+  {$IFDEF MSWINDOWS}
+  Result := TPdfDWriteMatcher(FImpl).ViewMetrics(Family, Weight, Italic,
+    Size, VM);
   {$ENDIF}
   if Result then
     FMetrics.Add(Key, VM);
