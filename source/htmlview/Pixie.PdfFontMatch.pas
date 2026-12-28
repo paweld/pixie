@@ -130,6 +130,12 @@ type
     // the text system for them); False: not known here
     function ViewMetrics(const Family: string; Weight: Integer;
       Italic: Boolean; Size: Single; out VM: TPixieViewMetrics): Boolean;
+    // The lines of normal line height of the family, weight, style and size
+    // (pixels) as the view has them in place of ViewMetrics (Linux:
+    // PixieFcLineMetrics); False where it takes ViewMetrics
+    function LineMetrics(const Family: string; Weight: Integer;
+      Italic: Boolean; Size: Single;
+      out Ascent, Descent, Height: Double): Boolean;
     // The glyphs the view draws a text (UTF-8) with, in the font of the
     // family, weight, style and size (pixels): the faces the text system
     // takes for its characters and the glyphs its shaping makes of them
@@ -4931,6 +4937,21 @@ begin
   F.M := M;
   F.Scale := Scale;
   FFallbacks.Add(Key, F);
+end;
+
+function TPixieFontMatcher.LineMetrics(const Family: string;
+  Weight: Integer; Italic: Boolean; Size: Single;
+  out Ascent, Descent, Height: Double): Boolean;
+begin
+  Result := False;
+  Ascent := 0;
+  Descent := 0;
+  Height := 0;
+  {$IF DEFINED(PIXIE_PDF_QT) OR DEFINED(PIXIE_PDF_FONTCONFIG)}
+  if (FImpl <> nil) and TPdfFcMatcher(FImpl).Update then
+    Result := PixieFcLineMetrics(TPdfFcMatcher(FImpl).FConfig, Family,
+      Weight, Italic, Size, Ascent, Descent, Height);
+  {$ENDIF}
 end;
 
 function TPixieFontMatcher.ViewMetrics(const Family: string;

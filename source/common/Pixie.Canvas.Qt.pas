@@ -1153,6 +1153,7 @@ var
   ResolvedFamily: string;
   {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
   Names: TPixieStringArray;
+  LineAscent, LineDescent, LineHeight: Double;
   {$ENDIF}
 begin
   Result := 0;
@@ -1209,6 +1210,18 @@ begin
   Metrics.Ascent := QFontMetrics_ascent(FM);
   Metrics.Descent := QFontMetrics_descent(FM);
   Metrics.Height := QFontMetrics_height(FM);
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  // The lines as the other canvases and the PDF have them (the text is
+  // drawn on the baseline, Metrics.Ascent below the top)
+  if PixieFcLineMetrics(nil, ResolvedFamily, Descr.Weight,
+    Descr.Style = fstItalic, Descr.Size, LineAscent, LineDescent,
+    LineHeight) then
+  begin
+    Metrics.Ascent := LineAscent;
+    Metrics.Descent := LineHeight - LineAscent;
+    Metrics.Height := LineHeight;
+  end;
+  {$ENDIF}
   Metrics.XHeight := QFontMetrics_xHeight(FM);
   if Metrics.XHeight = 0 then
     Metrics.XHeight := Descr.Size * 0.5;

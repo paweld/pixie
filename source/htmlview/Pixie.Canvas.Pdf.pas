@@ -152,6 +152,9 @@ type
     // Ascent of the face in a run of text of the view (GTK: Pango), in
     // pixels: the baseline of a text whose faces are this font
     RunAscent: Single;
+    // How far the baseline of the lines of the font (Metrics.Ascent) is
+    // below RunAscent, where the view draws a text of its faces
+    BaselineShift: Single;
     // A font of the font fallback of the text, made with the metrics of
     // its file: not a font the view makes for its family
     Fallback: Boolean;
@@ -3521,6 +3524,7 @@ var
   Synthetic, Oblique, FromFontFace: Boolean;
   Sim: TPixiePdfFontSim;
   VM: TPixieViewMetrics;
+  LineAscent, LineDescent, LineHeight: Double;
 begin
   FillChar(Metrics, SizeOf(Metrics), 0);
 
@@ -3618,6 +3622,16 @@ begin
     Metrics.Height := VM.Height;
     Metrics.XHeight := VM.XHeight;
     Metrics.ChWidth := VM.ChWidth;
+  end;
+  // The lines as the view has them
+  if FMatcher.Available and FMatcher.LineMetrics(Family, Descr.Weight,
+    Descr.Style = fstItalic, Descr.Size, LineAscent, LineDescent,
+    LineHeight) then
+  begin
+    Info.BaselineShift := LineAscent - Info.RunAscent;
+    Metrics.Ascent := LineAscent;
+    Metrics.Descent := LineHeight - LineAscent;
+    Metrics.Height := LineHeight;
   end;
 
   Metrics.SubShift := Metrics.Ascent * 0.25;
@@ -4978,7 +4992,7 @@ begin
         end;
         if Asc = 0 then
           Asc := Info.RunAscent;
-        TextY := Y + Asc;
+        TextY := Y + Asc + Info.BaselineShift;
       end;
     pvbLayout:
       begin

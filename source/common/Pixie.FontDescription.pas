@@ -247,6 +247,15 @@ function PixieFontconfigAvailable: Boolean;
 // some other family it falls back to does not count. A generic family is
 // always there. Config: the fontconfig configuration (nil: the current one)
 function PixieFcHasFamily(Config: Pointer; const Name: string): Boolean;
+// The lines of normal line height of the font fontconfig gives for a family
+// the system has (PixieFcHasFamily), of a weight and style, at Size pixels,
+// as Firefox has them on Linux: the ascent and the descent of the font
+// (hhea, or OS/2 with USE_TYPO_METRICS) rounded up, the height the greater
+// of their sum and the rounded height with the line gap. False if the
+// system has not the family or the font has no such tables.
+function PixieFcLineMetrics(Config: Pointer; const Family: string;
+  Weight: Integer; Italic: Boolean; Size: Double;
+  out Ascent, Descent, Height: Double): Boolean;
 {$ENDIF}
 
 {$IFDEF DARWIN}
@@ -325,7 +334,7 @@ implementation
 
 {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
 uses
-  Classes, dynlibs;
+  Classes, dynlibs, Math;
 {$ENDIF}
 {$IFDEF DARWIN}
 uses
@@ -1606,6 +1615,141 @@ end;
 
 var
   GFcGenericNames, GFcGenericFamilies: array of string;
+
+type
+  TPixieFcLineEntry = record
+    Key: string;
+    Found: Boolean;
+    Upm, Asc, Desc, Gap: Integer;  // design units, Desc positive
+  end;
+
+var
+  GFcLineEntries: array of TPixieFcLineEntry;
+
+function PixieFcLineMetrics(Config: Pointer; const Family: string;
+  Weight: Integer; Italic: Boolean; Size: Double;
+  out Ascent, Descent, Height: Double): Boolean;
+const
+  FcMatchPattern = 0;
+  FcResultMatch = 0;
+  FC_SLANT_ROMAN = 0;
+  FC_SLANT_ITALIC = 100;
+  UseTypoMetrics = $80;
+var
+  Key: string;
+  E: TPixieFcLineEntry;
+  I: Integer;
+  P, R: Pointer;
+  Res, Index: LongInt;
+  S: PAnsiChar;
+  FileName: string;
+  Head, Hhea, Os2: TBytes;
+  K: Double;
+
+  function U16(const T: TBytes; Off: Integer): Integer;
+  begin
+    Result := (T[Off] shl 8) or T[Off + 1];
+  end;
+
+  function S16(const T: TBytes; Off: Integer): Integer;
+  begin
+    Result := SmallInt(Word(U16(T, Off)));
+  end;
+
+begin
+  Result := False;
+  Ascent := 0;
+  Descent := 0;
+  Height := 0;
+  if (Family = '') or (Size <= 0) or not PixieFontconfigAvailable then Exit;
+  Key := IntToStr(PtrUInt(Config)) + #1 + LowerCase(Family) + #1 +
+    IntToStr(Weight) + #1 + IntToStr(Ord(Italic));
+  I := 0;
+  while (I < Length(GFcLineEntries)) and (GFcLineEntries[I].Key <> Key) do
+    Inc(I);
+  if I < Length(GFcLineEntries) then
+    E := GFcLineEntries[I]
+  else
+  begin
+    E.Key := Key;
+    E.Found := False;
+    E.Upm := 0;
+    E.Asc := 0;
+    E.Desc := 0;
+    E.Gap := 0;
+    FileName := '';
+    Index := 0;
+    if PixieFcHasFamily(Config, Family) then
+    begin
+      P := FcPatternCreate();
+      if P <> nil then
+      try
+        FcPatternAddString(P, 'family', PAnsiChar(UTF8Encode(Family)));
+        if Assigned(FcWeightFromOpenType) then
+          FcPatternAddInteger(P, 'weight', FcWeightFromOpenType(Weight));
+        if Italic then
+          FcPatternAddInteger(P, 'slant', FC_SLANT_ITALIC)
+        else
+          FcPatternAddInteger(P, 'slant', FC_SLANT_ROMAN);
+        FcConfigSubstitute(Config, P, FcMatchPattern);
+        FcDefaultSubstitute(P);
+        R := FcFontMatch(Config, P, Res);
+        if R <> nil then
+        begin
+          if FcPatternGetString(R, 'file', 0, S) = FcResultMatch then
+            FileName := string(UTF8String(S));
+          if FcPatternGetInteger(R, 'index', 0, Index) <> FcResultMatch then
+            Index := 0;
+          FcPatternDestroy(R);
+        end;
+      finally
+        FcPatternDestroy(P);
+      end;
+    end;
+    if FileName <> '' then
+    begin
+      Head := ReadFontTable(FileName, Index and $FFFF, 'head');
+      Hhea := ReadFontTable(FileName, Index and $FFFF, 'hhea');
+      Os2 := ReadFontTable(FileName, Index and $FFFF, 'OS/2');
+      if (Length(Head) >= 20) and (Length(Hhea) >= 10) then
+      begin
+        E.Upm := U16(Head, 18);
+        E.Asc := S16(Hhea, 4);
+        E.Desc := -S16(Hhea, 6);
+        E.Gap := S16(Hhea, 8);
+        if (Length(Os2) >= 74) and (((U16(Os2, 62) and UseTypoMetrics) <> 0)
+          or ((E.Asc = 0) and (E.Desc = 0))) then
+        begin
+          E.Asc := S16(Os2, 68);
+          E.Desc := -S16(Os2, 70);
+          E.Gap := S16(Os2, 72);
+        end;
+        if (E.Asc = 0) and (E.Desc = 0) and (Length(Os2) >= 78) then
+        begin
+          E.Asc := U16(Os2, 74);
+          E.Desc := U16(Os2, 76);
+          E.Gap := 0;
+        end;
+        E.Found := (E.Upm > 0) and (E.Asc + E.Desc > 0);
+      end;
+    end;
+    // Not kept when not found: a font of the family can be added later
+    if E.Found then
+    begin
+      SetLength(GFcLineEntries, Length(GFcLineEntries) + 1);
+      GFcLineEntries[High(GFcLineEntries)] := E;
+    end;
+  end;
+  if not E.Found then Exit;
+  K := Size / E.Upm;
+  // Ceil with a margin for the error of the scale (a whole number of
+  // pixels stays)
+  Ascent := Ceil(E.Asc * K - 1E-6);
+  Descent := Ceil(E.Desc * K - 1E-6);
+  Height := Max(Ascent + Descent,
+    Floor((E.Asc + E.Desc + Max(E.Gap, 0)) * K + 0.5));
+  Result := True;
+end;
 
 // The family of the font fontconfig gives for a generic family (Name in
 // lower case), '' without fontconfig

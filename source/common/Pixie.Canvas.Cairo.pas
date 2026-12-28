@@ -29,6 +29,10 @@ type
     // the text the first family has not are drawn in a later family of
     // the list that has them (PixieFamilyRuns)
     Families: TPixieFcFamilies;
+    // How far its baseline (Metrics.Ascent) is below where Pango puts it
+    // in a layout; known once ShiftKnown
+    BaselineShift: Single;
+    ShiftKnown: Boolean;
     destructor Destroy; override;
   end;
 
@@ -85,6 +89,7 @@ type
       const R: TPixieBorderRadiuses);
     procedure SetSourceColor(const C: TPixieWebColor);
     function NewDrawLayout: PPangoLayout;
+    function BaselineShift(Info: TPixieCairoFont): Single;
     procedure SetLayoutText(Layout: PPangoLayout; Info: TPixieCairoFont;
       const Text: string);
     procedure SetEmojiFonts(Layout: PPangoLayout; Info: TPixieCairoFont;
@@ -285,6 +290,7 @@ type
     Context: PPangoContext): gboolean; cdecl;
   TPangoFontMetricsGetHeight = function(Metrics: PPangoFontMetrics): Integer;
     cdecl;
+  TPangoLayoutGetBaseline = function(Layout: PPangoLayout): LongInt; cdecl;
   TPangoContextGetFontMap = function(Context: PPangoContext): Pointer; cdecl;
   TPangoShapeWithFlags = procedure(ItemText: PAnsiChar; ItemLength: LongInt;
     ParagraphText: PAnsiChar; ParagraphLength: LongInt; Analysis: Pointer;
@@ -320,6 +326,7 @@ var
   GPangoContextSetRoundGlyphPositions: TPangoContextSetRoundGlyphPositions;
   GPangoContextGetRoundGlyphPositions: TPangoContextGetRoundGlyphPositions;
   GPangoFontMetricsGetHeight: TPangoFontMetricsGetHeight;
+  GPangoLayoutGetBaseline: TPangoLayoutGetBaseline;
   GPangoShapeWithFlags: TPangoShapeWithFlags;
   GPangoContextGetFontMap: TPangoContextGetFontMap;
 
@@ -333,6 +340,8 @@ begin
     'pango_context_set_round_glyph_positions');
   @GPangoFontMetricsGetHeight := GetProcedureAddress(GPangoLib,
     'pango_font_metrics_get_height');
+  @GPangoLayoutGetBaseline := GetProcedureAddress(GPangoLib,
+    'pango_layout_get_baseline');
   @GPangoContextGetRoundGlyphPositions := GetProcedureAddress(GPangoLib,
     'pango_context_get_round_glyph_positions');
   @GPangoShapeWithFlags := GetProcedureAddress(GPangoLib,
@@ -1184,6 +1193,7 @@ var
   ResolvedFamily: string;
   Names: TPixieStringArray;
   ColorLevel: Integer;
+  LineAscent, LineDescent, LineHeight: Double;
 begin
   Result := 0;
 
@@ -1266,6 +1276,19 @@ begin
     Metrics.Descent := Metrics.Height - Metrics.Ascent;
     Metrics.XHeight := Descr.Size * 0.5;
   end;
+
+  {$IF DEFINED(UNIX) AND NOT DEFINED(DARWIN)}
+  // The lines as the other canvases and the PDF have them; the text is
+  // drawn on their baseline
+  if PixieFcLineMetrics(nil, ResolvedFamily, Descr.Weight,
+    Descr.Style = fstItalic, Descr.Size, LineAscent, LineDescent,
+    LineHeight) then
+  begin
+    Metrics.Ascent := LineAscent;
+    Metrics.Descent := LineHeight - LineAscent;
+    Metrics.Height := LineHeight;
+  end;
+  {$ENDIF}
 
   Metrics.FontSize := Descr.Size;
   Metrics.ChWidth := Descr.Size * 0.6;
@@ -1467,6 +1490,33 @@ begin
   end;
 end;
 
+// How far the baseline of a font is below where Pango puts it in a layout
+// of a text of the font (a layout of the faces of other characters can put
+// it lower, as the PDF takes it)
+function TPixieCairoCanvas.BaselineShift(Info: TPixieCairoFont): Single;
+var
+  Layout: PPangoLayout;
+begin
+  if not Info.ShiftKnown and (FPangoContext <> nil) then
+  begin
+    Info.BaselineShift := 0;
+    if Assigned(GPangoLayoutGetBaseline) then
+    begin
+      Layout := NewDrawLayout;
+      try
+        pango_layout_set_font_description(Layout, Info.FontDesc);
+        pango_layout_set_text(Layout, ' ', -1);
+        Info.BaselineShift := Info.Metrics.Ascent -
+          GPangoLayoutGetBaseline(Layout) / PANGO_SCALE;
+      finally
+        g_object_unref(Layout);
+      end;
+    end;
+    Info.ShiftKnown := True;
+  end;
+  Result := Info.BaselineShift;
+end;
+
 procedure TPixieCairoCanvas.DrawText(const Text: string;
   Handle: TPixieFontHandle; Color: TPixieWebColor;
   X, Y, W, H: Single);
@@ -1486,7 +1536,7 @@ begin
     // Text decoration is drawn at the element level (TPixieHtmlTag.DrawBackground)
 
     SetSourceColor(Color);
-    cairo_move_to(FCairo, X, Y);
+    cairo_move_to(FCairo, X, Y + BaselineShift(Info));
     pango_cairo_show_layout(FCairo, Layout);
   finally
     g_object_unref(Layout);
@@ -1510,7 +1560,7 @@ begin
     pango_layout_set_width(Layout, -1);
 
     // Position at baseline
-    cairo_move_to(FCairo, X, BaselineY - Metrics.Ascent);
+    cairo_move_to(FCairo, X, BaselineY - Metrics.Ascent + BaselineShift(Info));
     // Convert text layout to path, then stroke
     pango_cairo_layout_path(FCairo, Layout);
     SetSourceColor(Color);
