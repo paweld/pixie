@@ -630,6 +630,7 @@ end;
 constructor TPixieD2DCanvas.Create;
 var
   Unk: IUnknown;
+  Factory2: IDWriteFactory2;
 begin
   inherited Create;
   FViewWidth := 800;
@@ -646,13 +647,15 @@ begin
     IID_IDWriteFactory, Unk)) then
     Unk.QueryInterface(IID_IDWriteFactory, FDWriteFactory);
 
-  // Colour fonts (Windows 8.1 and later; the flag is not known before)
+  // Colour fonts (Windows 8.1 and later; the flag is not known before).
+  // Queried straight into an IDWriteFactory2 variable: FPC 3.2.4 with -CR
+  // turns the hard cast IDWriteFactory2(Unk) into a class cast and fails.
   FTextOptions := D2D1_DRAW_TEXT_OPTIONS_NONE;
   if (FDWriteFactory <> nil) and Succeeded(FDWriteFactory.QueryInterface(
-    IID_IDWriteFactory2_Color, Unk)) then
+    IID_IDWriteFactory2_Color, Factory2)) then
   begin
     FTextOptions := D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
-    if Failed(IDWriteFactory2(Unk).GetSystemFontFallback(FFontFallback)) then
+    if Failed(Factory2.GetSystemFontFallback(FFontFallback)) then
       FFontFallback := nil;
   end;
 
