@@ -227,9 +227,7 @@ end;
 
 ## Download
 
-Pre-built demo application for Windows:
-
-[**Download latest release**](https://gitlab.com/api/v4/projects/retrofoxed%2Fpixie/packages/generic/pixie-demo/1.0.0/PixieDemo-win64.zip)
+[**Download latest release**](https://github.com/paweld/pixie/archive/refs/heads/master.zip)
 
 ## Licence
 
